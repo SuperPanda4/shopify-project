@@ -64,7 +64,6 @@ CREATE TABLE IF NOT EXISTS fact_ad_spend_daily (
 );
 
 -- Note: skipping fact_order_items for the mock data to keep the seed fast, 
--- but you can add it later for deeper product analytics.
 """
 
 def setup_and_seed_database():
