@@ -63,7 +63,6 @@ CREATE TABLE IF NOT EXISTS fact_ad_spend_daily (
     meta_reported_rev NUMERIC(10, 2) DEFAULT 0.00
 );
 
--- Note: skipping fact_order_items for the mock data to keep the seed fast, 
 """
 
 def setup_and_seed_database():
