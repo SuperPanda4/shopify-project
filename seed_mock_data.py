@@ -9,12 +9,22 @@ from dotenv import load_dotenv
 load_dotenv()
 fake = Faker()
 
-DATABASE_URL = os.getenv("DATABASE_URL")
+# Point to TEST_DATABASE_URL first to protect production
+DATABASE_URL = os.getenv("TEST_DATABASE_URL") or os.getenv("DATABASE_URL")
 
-# --- 1. Full Production DDL Statements ---
 DDL_QUERIES = """
-CREATE TABLE IF NOT EXISTS dim_customers (
+CREATE TABLE IF NOT EXISTS  dim_merchants (
+    merchant_id BIGINT PRIMARY KEY,
+    store_name VARCHAR(255) NOT NULL,
+    myshopify_domain VARCHAR(255) UNIQUE NOT NULL,
+    currency VARCHAR(3) DEFAULT 'USD',
+    timezone VARCHAR(64) DEFAULT 'UTC',
+    created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS  dim_customers (
     customer_id BIGINT PRIMARY KEY,
+    merchant_id BIGINT NOT NULL REFERENCES dim_merchants(merchant_id) ON DELETE CASCADE,
     email_hash VARCHAR(64),
     created_at TIMESTAMPTZ NOT NULL,
     first_order_date DATE,
@@ -23,8 +33,9 @@ CREATE TABLE IF NOT EXISTS dim_customers (
     country_code VARCHAR(2)
 );
 
-CREATE TABLE IF NOT EXISTS dim_products (
+CREATE TABLE IF NOT EXISTS  dim_products (
     variant_id BIGINT PRIMARY KEY,
+    merchant_id BIGINT NOT NULL REFERENCES dim_merchants(merchant_id) ON DELETE CASCADE,
     product_id BIGINT NOT NULL,
     title VARCHAR(255) NOT NULL,
     sku VARCHAR(100),
@@ -33,8 +44,9 @@ CREATE TABLE IF NOT EXISTS dim_products (
     updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
 );
 
-CREATE TABLE IF NOT EXISTS fact_orders (
+CREATE TABLE IF NOT EXISTS  fact_orders (
     order_id BIGINT PRIMARY KEY,
+    merchant_id BIGINT NOT NULL REFERENCES dim_merchants(merchant_id) ON DELETE CASCADE,
     customer_id BIGINT REFERENCES dim_customers(customer_id),
     order_timestamp TIMESTAMPTZ NOT NULL,
     order_date DATE NOT NULL,
@@ -50,8 +62,9 @@ CREATE TABLE IF NOT EXISTS fact_orders (
     is_first_order BOOLEAN DEFAULT FALSE
 );
 
-CREATE TABLE IF NOT EXISTS fact_ad_spend_daily (
+CREATE TABLE IF NOT EXISTS  fact_ad_spend_daily (
     spend_id VARCHAR(64) PRIMARY KEY,
+    merchant_id BIGINT NOT NULL REFERENCES dim_merchants(merchant_id) ON DELETE CASCADE,
     spend_date DATE NOT NULL,
     channel VARCHAR(32) DEFAULT 'Meta',
     campaign_id VARCHAR(64) NOT NULL,
@@ -60,80 +73,243 @@ CREATE TABLE IF NOT EXISTS fact_ad_spend_daily (
     impressions INT DEFAULT 0,
     clicks INT DEFAULT 0,
     meta_reported_conv INT DEFAULT 0,
-    meta_reported_rev NUMERIC(10, 2) DEFAULT 0.00
+    meta_reported_rev NUMERIC(10, 2) DEFAULT 0.00,
+    load_ts TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
 );
 
+CREATE INDEX IF NOT EXISTS idx_orders_date ON fact_orders(order_date);
+CREATE INDEX IF NOT EXISTS idx_spend_date ON fact_ad_spend_daily(spend_date);
+CREATE INDEX IF NOT EXISTS idx_order_items_merchant ON fact_order_items (merchant_id);
 """
 
 def setup_and_seed_database():
-    print("Connecting to Neon database...")
+    if not DATABASE_URL:
+        raise ValueError("DATABASE_URL / TEST_DATABASE_URL not found in environment.")
+
+    print(f"Connecting to database...")
     conn = psycopg2.connect(DATABASE_URL)
     cur = conn.cursor()
 
-    print("Creating schema...")
+    print("Running DDL migration with multi-tenant architecture...")
     cur.execute(DDL_QUERIES)
     conn.commit()
 
-    print("Seeding mock products...")
-    products = []
-    for i in range(1, 6):
-        retail = round(random.uniform(20.0, 100.0), 2)
-        cogs = round(retail * random.uniform(0.2, 0.4), 2)
-        sku = f"SKU-{fake.random_int(min=1000, max=9999)}"
-        products.append((i, i*10, f"Mock Product {i}", sku, retail, cogs))
-    
-    execute_values(cur, "INSERT INTO dim_products (variant_id, product_id, title, sku, retail_price, cogs) VALUES %s ON CONFLICT DO NOTHING", products)
+    # --- 1. Seed Merchants ---
+    merchants = [
+        (1001, "Pulse Apparel", "pulse-apparel.myshopify.com", "USD", "America/New_York"),
+        (1002, "Peak Supplements", "peak-supplements.myshopify.com", "USD", "America/Chicago"),
+    ]
+    execute_values(
+        cur,
+        """
+        INSERT INTO dim_merchants (merchant_id, store_name, myshopify_domain, currency, timezone)
+        VALUES %s
+        ON CONFLICT (merchant_id) DO UPDATE SET
+            store_name = EXCLUDED.store_name,
+            myshopify_domain = EXCLUDED.myshopify_domain;
+        """,
+        merchants
+    )
 
-    print("Seeding mock customers and orders...")
     end_date = datetime.utcnow()
-    customers = []
-    orders = []
 
-    for i in range(1, 201):
-        customer_id = fake.random_int(min=1000, max=9999)
-        order_date_obj = end_date - timedelta(days=random.randint(0, 30))
-        
-        retail = round(random.uniform(20.0, 150.0), 2)
-        customers.append((customer_id, fake.sha256()[:64], order_date_obj, order_date_obj.date(), 1, retail, fake.country_code()))
-        
-        cogs_total = round(retail * 0.3, 2)
-        gateway_fee = round((retail * 0.029) + 0.30, 2)
-        tax = round(retail * 0.20, 2)
-        shipping_collected = 5.00
-        shipping_cost = 4.50
-        
-        status = random.choices(["paid", "refunded"], weights=[0.9, 0.1])[0]
-        refund = retail if status == "refunded" else 0.00
-        
-        orders.append((
-            fake.random_int(min=10000, max=99999), customer_id, order_date_obj, order_date_obj.date(),
-            status, retail, 0.00, refund, tax, shipping_collected, shipping_cost, cogs_total, gateway_fee, True
-        ))
+    for merchant_id, store_name, _, _, _ in merchants:
+        print(f"Seeding data for merchant {merchant_id} ({store_name})...")
 
-    execute_values(cur, "INSERT INTO dim_customers (customer_id, email_hash, created_at, first_order_date, total_orders_count, total_spend, country_code) VALUES %s ON CONFLICT DO NOTHING", customers)
-    execute_values(cur, "INSERT INTO fact_orders (order_id, customer_id, order_timestamp, order_date, financial_status, gross_sales, discount_amount, refund_amount, tax_amount, shipping_collected, shipping_cost, cogs_total, gateway_fee_est, is_first_order) VALUES %s ON CONFLICT DO NOTHING", orders)
+        # --- 2. Seed Products ---
+        products = []
+        for i in range(1, 6):
+            variant_id = int(f"{merchant_id}{i}")
+            product_id = int(f"{merchant_id}{i*10}")
+            retail = round(random.uniform(25.0, 120.0), 2)
+            cogs = round(retail * random.uniform(0.25, 0.40), 2)
+            sku = f"SKU-{merchant_id}-{fake.random_int(min=100, max=999)}"
+            products.append((variant_id, merchant_id, product_id, f"{store_name} Item {i}", sku, retail, cogs))
 
-    print("Seeding mock Meta Ad spend...")
-    ad_spend = []
-    for days_ago in range(31):
-        spend_date = (end_date - timedelta(days=days_ago)).date()
-        daily_spend = round(random.uniform(50.0, 200.0), 2)
-        impressions = int(daily_spend * random.uniform(80, 120))
-        clicks = int(impressions * 0.02)
-        meta_conv = int(clicks * 0.05)
-        meta_rev = round(meta_conv * random.uniform(30.0, 80.0), 2)
+        execute_values(
+            cur,
+            """
+            INSERT INTO dim_products (variant_id, merchant_id, product_id, title, sku, retail_price, cogs)
+            VALUES %s
+            ON CONFLICT (variant_id) DO UPDATE SET
+                retail_price = EXCLUDED.retail_price,
+                cogs = EXCLUDED.cogs;
+            """,
+            products
+        )
+
+        # --- 3. Seed Customers & Orders ---
+        customers = []
+        orders = []
+
+        for _ in range(75):
+            customer_id = int(f"{merchant_id}{fake.random_int(min=1000, max=9999)}")
+            order_date_obj = end_date - timedelta(days=random.randint(0, 30))
+            retail = round(random.uniform(30.0, 160.0), 2)
+
+            customers.append((
+                customer_id,
+                merchant_id,
+                fake.sha256()[:64],
+                order_date_obj,
+                order_date_obj.date(),
+                1,
+                retail,
+                fake.country_code()
+            ))
+
+            cogs_total = round(retail * 0.32, 2)
+            gateway_fee = round((retail * 0.029) + 0.30, 2)
+            tax = round(retail * 0.08, 2)
+            shipping_collected = 6.00
+            shipping_cost = 5.20
+
+            status = random.choices(["paid", "refunded"], weights=[0.92, 0.08])[0]
+            refund = retail if status == "refunded" else 0.00
+            order_id = int(f"{merchant_id}{fake.random_int(min=10000, max=99999)}")
+
+            orders.append((
+                order_id,
+                merchant_id,
+                customer_id,
+                order_date_obj,
+                order_date_obj.date(),
+                status,
+                retail,
+                0.00,
+                refund,
+                tax,
+                shipping_collected,
+                shipping_cost,
+                cogs_total,
+                gateway_fee,
+                True
+            ))
+
+        execute_values(
+            cur,
+            """
+            INSERT INTO dim_customers (customer_id, merchant_id, email_hash, created_at, first_order_date, total_orders_count, total_spend, country_code)
+            VALUES %s
+            ON CONFLICT (customer_id) DO UPDATE SET
+                total_spend = EXCLUDED.total_spend,
+                total_orders_count = EXCLUDED.total_orders_count;
+            """,
+            customers
+        )
+
+        execute_values(
+            cur,
+            """
+            INSERT INTO fact_orders (
+                order_id, merchant_id, customer_id, order_timestamp, order_date, financial_status,
+                gross_sales, discount_amount, refund_amount, tax_amount, shipping_collected,
+                shipping_cost, cogs_total, gateway_fee_est, is_first_order
+            )
+            VALUES %s
+            ON CONFLICT (order_id) DO UPDATE SET
+                financial_status = EXCLUDED.financial_status,
+                refund_amount = EXCLUDED.refund_amount;
+            """,
+            orders
+        )
+
+        # --- 4. Seed Order Items ---
+        order_items = []
         
-        ad_spend.append((
-            f"{spend_date}_CAMP123", spend_date, "Meta", "CAMP123", "Prospecting - Broad", 
-            daily_spend, impressions, clicks, meta_conv, meta_rev
-        ))
-    
-    execute_values(cur, "INSERT INTO fact_ad_spend_daily (spend_id, spend_date, channel, campaign_id, campaign_name, ad_spend, impressions, clicks, meta_reported_conv, meta_reported_rev) VALUES %s ON CONFLICT DO NOTHING", ad_spend)
+        # Loop through the orders we just generated
+        for order in orders:
+            order_id = order[0]  # The first element is order_id
+            
+            # Pick 1 to 3 random products from this merchant's catalog
+            num_items = random.randint(1, 3)
+            selected_products = random.sample(products, num_items)
+            
+            for index, prod in enumerate(selected_products):
+                variant_id = prod[0]
+                unit_price = prod[5]
+                unit_cogs = prod[6]
+                
+                quantity = random.randint(1, 2)
+                line_total_net = round(unit_price * quantity, 2)
+                
+                # Generate a unique line_item_id combining order_id and an index
+                line_item_id = int(f"{order_id}{index}")
+                
+                order_items.append((
+                    line_item_id,
+                    merchant_id,
+                    order_id,
+                    variant_id,
+                    quantity,
+                    unit_price,
+                    unit_cogs,
+                    0.00, # line_discount
+                    line_total_net
+                ))
+
+        execute_values(
+            cur,
+            """
+            INSERT INTO fact_order_items (
+                line_item_id, merchant_id, order_id, variant_id, 
+                quantity, unit_price, unit_cogs, line_discount, line_total_net
+            )
+            VALUES %s
+            ON CONFLICT (line_item_id) DO UPDATE SET
+                quantity = EXCLUDED.quantity,
+                line_total_net = EXCLUDED.line_total_net;
+            """,
+            order_items
+        )
+
+        # --- 5. Seed Ad Spend ---
+        ad_spend = []
+        for days_ago in range(31):
+            spend_date = (end_date - timedelta(days=days_ago)).date()
+            daily_spend = round(random.uniform(60.0, 220.0), 2)
+            impressions = int(daily_spend * random.uniform(85, 115))
+            clicks = int(impressions * 0.022)
+            meta_conv = int(clicks * 0.045)
+            meta_rev = round(meta_conv * random.uniform(35.0, 75.0), 2)
+            spend_id = f"{merchant_id}_{spend_date}_CAMP01"
+
+            ad_spend.append((
+                spend_id,
+                merchant_id,
+                spend_date,
+                "Meta",
+                "CAMP01",
+                f"{store_name} - Retargeting & Lookalike",
+                daily_spend,
+                impressions,
+                clicks,
+                meta_conv,
+                meta_rev
+            ))
+
+        execute_values(
+            cur,
+            """
+            INSERT INTO fact_ad_spend_daily (
+                spend_id, merchant_id, spend_date, channel, campaign_id, campaign_name,
+                ad_spend, impressions, clicks, meta_reported_conv, meta_reported_rev
+            )
+            VALUES %s
+            ON CONFLICT (spend_id) DO UPDATE SET
+                ad_spend = EXCLUDED.ad_spend,
+                impressions = EXCLUDED.impressions,
+                clicks = EXCLUDED.clicks,
+                meta_reported_conv = EXCLUDED.meta_reported_conv,
+                meta_reported_rev = EXCLUDED.meta_reported_rev;
+            """,
+            ad_spend
+        )
 
     conn.commit()
     cur.close()
     conn.close()
-    print("✅ Database successfully seeded with 30 days of production-ready mock data!")
+    print("✅ Seed completed successfully with multi-tenant isolation and ON CONFLICT upsert rules.")
 
 if __name__ == "__main__":
     setup_and_seed_database()
