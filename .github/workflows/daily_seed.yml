@@ -1,0 +1,30 @@
+name: Daily Mock Data Seed
+
+on:
+  schedule:
+    - cron: '0 2 * * *'
+  workflow_dispatch: # Allows manual trigger from the GitHub web UI
+
+jobs:
+  seed:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+
+      - name: Run seed script
+        env:
+          TEST_DATABASE_URL: ${{ secrets.TEST_DATABASE_URL }}
+        run: |
+          python seed_mock_data.py
