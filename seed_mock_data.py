@@ -62,6 +62,18 @@ CREATE TABLE IF NOT EXISTS  fact_orders (
     is_first_order BOOLEAN DEFAULT FALSE
 );
 
+CREATE TABLE IF NOT EXISTS fact_order_items (
+    line_item_id        BIGINT PRIMARY KEY,
+    merchant_id         BIGINT NOT NULL REFERENCES dim_merchants(merchant_id) ON DELETE CASCADE,
+    order_id            BIGINT REFERENCES fact_orders(order_id) ON DELETE CASCADE,
+    variant_id          BIGINT REFERENCES dim_products(variant_id),
+    quantity            INT NOT NULL,
+    unit_price          NUMERIC(10, 2) NOT NULL,
+    unit_cogs           NUMERIC(10, 2) DEFAULT 0.00,
+    line_discount       NUMERIC(10, 2) DEFAULT 0.00,
+    line_total_net      NUMERIC(10, 2) NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS  fact_ad_spend_daily (
     spend_id VARCHAR(64) PRIMARY KEY,
     merchant_id BIGINT NOT NULL REFERENCES dim_merchants(merchant_id) ON DELETE CASCADE,
