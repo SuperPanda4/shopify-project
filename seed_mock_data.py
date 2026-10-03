@@ -13,7 +13,7 @@ fake = Faker()
 DATABASE_URL = os.getenv("TEST_DATABASE_URL") or os.getenv("DATABASE_URL")
 
 DDL_QUERIES = """
-CREATE TABLE IF NOT EXISTS  dim_merchants (
+CREATE TABLE IF NOT EXISTS dim_merchants (
     merchant_id BIGINT PRIMARY KEY,
     store_name VARCHAR(255) NOT NULL,
     myshopify_domain VARCHAR(255) UNIQUE NOT NULL,
@@ -22,7 +22,7 @@ CREATE TABLE IF NOT EXISTS  dim_merchants (
     created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
 );
 
-CREATE TABLE IF NOT EXISTS  dim_customers (
+CREATE TABLE IF NOT EXISTS dim_customers (
     customer_id BIGINT PRIMARY KEY,
     merchant_id BIGINT NOT NULL REFERENCES dim_merchants(merchant_id) ON DELETE CASCADE,
     email_hash VARCHAR(64),
@@ -33,7 +33,7 @@ CREATE TABLE IF NOT EXISTS  dim_customers (
     country_code VARCHAR(2)
 );
 
-CREATE TABLE IF NOT EXISTS  dim_products (
+CREATE TABLE IF NOT EXISTS dim_products (
     variant_id BIGINT PRIMARY KEY,
     merchant_id BIGINT NOT NULL REFERENCES dim_merchants(merchant_id) ON DELETE CASCADE,
     product_id BIGINT NOT NULL,
@@ -44,7 +44,7 @@ CREATE TABLE IF NOT EXISTS  dim_products (
     updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
 );
 
-CREATE TABLE IF NOT EXISTS  fact_orders (
+CREATE TABLE IF NOT EXISTS fact_orders (
     order_id BIGINT PRIMARY KEY,
     merchant_id BIGINT NOT NULL REFERENCES dim_merchants(merchant_id) ON DELETE CASCADE,
     customer_id BIGINT REFERENCES dim_customers(customer_id),
@@ -74,7 +74,7 @@ CREATE TABLE IF NOT EXISTS fact_order_items (
     line_total_net      NUMERIC(10, 2) NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS  fact_ad_spend_daily (
+CREATE TABLE IF NOT EXISTS fact_ad_spend_daily (
     spend_id VARCHAR(64) PRIMARY KEY,
     merchant_id BIGINT NOT NULL REFERENCES dim_merchants(merchant_id) ON DELETE CASCADE,
     spend_date DATE NOT NULL,
@@ -229,11 +229,8 @@ def setup_and_seed_database():
         # --- 4. Seed Order Items ---
         order_items = []
         
-        # Loop through the orders we just generated
         for order in orders:
-            order_id = order[0]  # The first element is order_id
-            
-            # Pick 1 to 3 random products from this merchant's catalog
+            order_id = order[0]
             num_items = random.randint(1, 3)
             selected_products = random.sample(products, num_items)
             
@@ -244,8 +241,6 @@ def setup_and_seed_database():
                 
                 quantity = random.randint(1, 2)
                 line_total_net = round(unit_price * quantity, 2)
-                
-                # Generate a unique line_item_id combining order_id and an index
                 line_item_id = int(f"{order_id}{index}")
                 
                 order_items.append((
@@ -256,7 +251,7 @@ def setup_and_seed_database():
                     quantity,
                     unit_price,
                     unit_cogs,
-                    0.00, # line_discount
+                    0.00,
                     line_total_net
                 ))
 
