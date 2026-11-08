@@ -1,0 +1,134 @@
+"""TikTok Ads -> fact_ad_spend_daily.
+
+Uses the TikTok *Business* (Marketing) API synchronous report endpoint:
+  GET https://business-api.tiktok.com/open_api/v1.3/report/integrated/get/
+
+Note: /v2/research/adlib/ad/report/ is TikTok's *Research API* (the public
+Commercial Content Library for academic researchers). It does not return an
+advertiser's own spend, so it can't feed this table.
+
+Run:  python -m etl.extract_tiktok [--days 30]
+
+Required env vars (see .env.example):
+  TIKTOK_ACCESS_TOKEN    long-lived token from your TikTok for Business developer app
+  TIKTOK_ADVERTISER_ID   the ad account to report on
+Optional:
+  TIKTOK_API_BASE_URL        default https://business-api.tiktok.com
+                             (sandbox: https://sandbox-ads.tiktok.com)
+  TIKTOK_CONVERSION_METRIC   default "complete_payment"            (purchase count)
+  TIKTOK_REVENUE_METRIC      default "total_complete_payment_rate" (purchase value; yes,
+                             TikTok names the value metric "..._rate")
+"""
+import argparse
+import json
+import os
+from datetime import datetime, timedelta, timezone
+from typing import Iterator, List, Tuple
+
+import requests
+
+from etl.ad_spend import TIKTOK, AdSpendRow, to_count, to_date, to_money, upsert_ad_spend
+from etl.db import get_db_connection, get_merchant_id
+
+# Override TIKTOK_API_BASE_URL with https://sandbox-ads.tiktok.com to test against the sandbox.
+API_BASE_URL = os.getenv("TIKTOK_API_BASE_URL", "https://business-api.tiktok.com").rstrip("/")
+REPORT_URL = f"{API_BASE_URL}/open_api/v1.3/report/integrated/get/"
+MAX_DAYS_PER_REQUEST = 30  # TikTok's limit when grouping by stat_time_day
+PAGE_SIZE = 1000
+
+
+def _metric_names() -> Tuple[str, str]:
+    return (
+        os.getenv("TIKTOK_CONVERSION_METRIC", "complete_payment"),
+        os.getenv("TIKTOK_REVENUE_METRIC", "total_complete_payment_rate"),
+    )
+
+
+def date_windows(start_date, end_date, size=MAX_DAYS_PER_REQUEST) -> Iterator[tuple]:
+    """Split [start, end] (inclusive) into windows of at most `size` days."""
+    cursor = start_date
+    while cursor <= end_date:
+        window_end = min(cursor + timedelta(days=size - 1), end_date)
+        yield cursor, window_end
+        cursor = window_end + timedelta(days=1)
+
+
+def fetch_tiktok_rows(start_date, end_date) -> List[dict]:
+    headers = {"Access-Token": os.environ["TIKTOK_ACCESS_TOKEN"]}
+    conv_metric, rev_metric = _metric_names()
+    metrics = ["campaign_name", "spend", "impressions", "clicks", conv_metric, rev_metric]
+
+    rows: List[dict] = []
+    for window_start, window_end in date_windows(start_date, end_date):
+        page = 1
+        while True:
+            params = {
+                "advertiser_id": os.environ["TIKTOK_ADVERTISER_ID"],
+                "report_type": "BASIC",
+                "data_level": "AUCTION_CAMPAIGN",
+                "dimensions": json.dumps(["campaign_id", "stat_time_day"]),
+                "metrics": json.dumps(metrics),
+                "start_date": window_start.isoformat(),
+                "end_date": window_end.isoformat(),
+                "page": page,
+                "page_size": PAGE_SIZE,
+            }
+            response = requests.get(REPORT_URL, headers=headers, params=params, timeout=60)
+            response.raise_for_status()
+            payload = response.json()
+            # TikTok returns HTTP 200 with a non-zero `code` on errors.
+            if payload.get("code") != 0:
+                raise RuntimeError(f"TikTok API error {payload.get('code')}: {payload.get('message')}")
+
+            data = payload.get("data", {})
+            rows.extend(data.get("list", []))
+            total_pages = data.get("page_info", {}).get("total_page", 1)
+            if page >= total_pages:
+                break
+            page += 1
+    return rows
+
+
+def normalize_tiktok_rows(report_rows: List[dict], merchant_id: int) -> List[AdSpendRow]:
+    """Map integrated-report rows to AdSpendRow. TikTok sends numbers as strings."""
+    conv_metric, rev_metric = _metric_names()
+    rows = []
+    for r in report_rows:
+        dims = r.get("dimensions", {})
+        m = r.get("metrics", {})
+        rows.append(
+            AdSpendRow(
+                merchant_id=merchant_id,
+                spend_date=to_date(dims["stat_time_day"]),  # "2026-11-01 00:00:00"
+                channel=TIKTOK,
+                campaign_id=str(dims["campaign_id"]),
+                campaign_name=m.get("campaign_name") or "Unknown Campaign",
+                ad_spend=to_money(m.get("spend")),
+                impressions=to_count(m.get("impressions")),
+                clicks=to_count(m.get("clicks")),
+                platform_conversions=to_count(m.get(conv_metric)),
+                platform_revenue=to_money(m.get(rev_metric)),
+            )
+        )
+    return rows
+
+
+def run(days_back: int = 7) -> int:
+    merchant_id = get_merchant_id()
+    end_date = datetime.now(timezone.utc).date()
+    start_date = end_date - timedelta(days=days_back)
+
+    rows = normalize_tiktok_rows(fetch_tiktok_rows(start_date, end_date), merchant_id)
+    conn = get_db_connection()
+    try:
+        written = upsert_ad_spend(conn, rows)
+    finally:
+        conn.close()
+    print(f"TikTok: upserted {written} rows ({start_date} -> {end_date}).")
+    return written
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--days", type=int, default=30, help="days of history to sync")
+    run(days_back=parser.parse_args().days)

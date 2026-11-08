@@ -1,0 +1,76 @@
+"""Offline tests: each connector's sample JSON -> the same unified row shape.
+
+Run:  python -m unittest discover tests
+"""
+import unittest
+from datetime import date
+from decimal import Decimal
+
+from etl.ad_spend import AdSpendRow
+from etl.extract_google_ads import normalize_google_ads_rows
+from etl.extract_meta import normalize_meta_rows
+from etl.extract_tiktok import date_windows, normalize_tiktok_rows
+
+MERCHANT = 1001
+
+
+class NormalizeTests(unittest.TestCase):
+    def test_meta(self):
+        [row] = normalize_meta_rows(
+            [{
+                "date_start": "2026-11-01", "campaign_id": "238", "campaign_name": "Retargeting",
+                "spend": "123.456", "impressions": "10000", "clicks": "220",
+                "actions": [{"action_type": "link_click", "value": "220"},
+                            {"action_type": "purchase", "value": "9"}],
+                "action_values": [{"action_type": "purchase", "value": "450.10"}],
+            }],
+            MERCHANT,
+        )
+        self.assertEqual(row, AdSpendRow(MERCHANT, date(2026, 11, 1), "Meta", "238", "Retargeting",
+                                         Decimal("123.46"), 10000, 220, 9, Decimal("450.10")))
+        self.assertEqual(row.spend_id, "1001_Meta_2026-11-01_238")
+
+    def test_google_ads(self):
+        [row] = normalize_google_ads_rows(
+            [{
+                "campaign": {"resourceName": "customers/1/campaigns/555", "id": "555", "name": "Search - Brand"},
+                "metrics": {"costMicros": "45670000", "impressions": "3000", "clicks": "150",
+                            "conversions": 7.6, "conversionsValue": 389.5},
+                "segments": {"date": "2026-11-02"},
+            }],
+            MERCHANT,
+        )
+        self.assertEqual(row.ad_spend, Decimal("45.67"))
+        self.assertEqual(row.platform_conversions, 8)  # fractional conversions rounded
+        self.assertEqual(row.platform_revenue, Decimal("389.50"))
+        self.assertEqual(row.spend_id, "1001_Google_2026-11-02_555")
+
+    def test_google_ads_missing_metrics_default_to_zero(self):
+        [row] = normalize_google_ads_rows(
+            [{"campaign": {"id": "1", "name": "Paused"}, "metrics": {}, "segments": {"date": "2026-11-02"}}],
+            MERCHANT,
+        )
+        self.assertEqual((row.ad_spend, row.impressions, row.clicks), (Decimal("0.00"), 0, 0))
+
+    def test_tiktok(self):
+        [row] = normalize_tiktok_rows(
+            [{
+                "dimensions": {"campaign_id": "1789012345678901234", "stat_time_day": "2026-11-03 00:00:00"},
+                "metrics": {"campaign_name": "Spark Ads", "spend": "80.00", "impressions": "25000",
+                            "clicks": "400", "complete_payment": "12", "total_complete_payment_rate": "600.25"},
+            }],
+            MERCHANT,
+        )
+        self.assertEqual(row.spend_date, date(2026, 11, 3))
+        self.assertEqual((row.platform_conversions, row.platform_revenue), (12, Decimal("600.25")))
+        self.assertLessEqual(len(row.spend_id), 64)  # VARCHAR(64)
+
+    def test_tiktok_date_windows(self):
+        windows = list(date_windows(date(2026, 1, 1), date(2026, 3, 1)))
+        self.assertEqual(windows[0], (date(2026, 1, 1), date(2026, 1, 30)))
+        self.assertEqual(windows[-1][1], date(2026, 3, 1))
+        self.assertTrue(all((end - start).days < 30 for start, end in windows))
+
+
+if __name__ == "__main__":
+    unittest.main()

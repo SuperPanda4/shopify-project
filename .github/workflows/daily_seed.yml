@@ -27,4 +27,4 @@ jobs:
         env:
           TEST_DATABASE_URL: ${{ secrets.TEST_DATABASE_URL }}
         run: |
-          python seed_mock_data.py
+          python scripts/seed_mock_data.py

@@ -1,5 +1,15 @@
--- 1. Dim Customers (Tracks lifetime value & cohort data)
-CREATE OR REPLACE TABLE IF NOT EXISTS dim_customers (
+-- 1. Dim Merchants (tenant table: every other table references it)
+CREATE TABLE IF NOT EXISTS dim_merchants (
+    merchant_id         BIGINT PRIMARY KEY,
+    store_name          VARCHAR(255) NOT NULL,
+    myshopify_domain    VARCHAR(255) UNIQUE NOT NULL,
+    currency            VARCHAR(3) DEFAULT 'USD',
+    timezone            VARCHAR(64) DEFAULT 'UTC',
+    created_at          TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+);
+
+-- 2. Dim Customers (Tracks lifetime value & cohort data)
+CREATE TABLE IF NOT EXISTS dim_customers (
     customer_id         BIGINT PRIMARY KEY,
     merchant_id         BIGINT NOT NULL REFERENCES dim_merchants(merchant_id) ON DELETE CASCADE,
     email_hash          VARCHAR(64),
@@ -10,18 +20,8 @@ CREATE OR REPLACE TABLE IF NOT EXISTS dim_customers (
     country_code        VARCHAR(2)
 );
 
--- 2. Dim Merchants  new addition for sellers
-CREATE OR REPLACE TABLE IF NOT EXISTS dim_merchants (
-    merchant_id         BIGINT PRIMARY KEY,
-    store_name          VARCHAR(255) NOT NULL,
-    myshopify_domain    VARCHAR(255) UNIQUE NOT NULL,
-    currency            VARCHAR(3) DEFAULT 'USD',
-    timezone            VARCHAR(64) DEFAULT 'UTC',
-    created_at          TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
-);
-
 -- 3. Dim Products (Crucial for Cost of Goods Sold / COGS)
-CREATE OR REPLACE TABLE IF NOT EXISTS dim_products (
+CREATE TABLE IF NOT EXISTS dim_products (
     variant_id          BIGINT PRIMARY KEY,
     merchant_id         BIGINT NOT NULL REFERENCES dim_merchants(merchant_id) ON DELETE CASCADE,
     product_id          BIGINT NOT NULL,
@@ -33,7 +33,7 @@ CREATE OR REPLACE TABLE IF NOT EXISTS dim_products (
 );
 
 -- 4. Fact Orders (Financial transaction level)
-CREATE OR REPLACE TABLE IF NOT EXISTS fact_orders (
+CREATE TABLE IF NOT EXISTS fact_orders (
     order_id            BIGINT PRIMARY KEY,
     merchant_id         BIGINT NOT NULL REFERENCES dim_merchants(merchant_id) ON DELETE CASCADE,
     customer_id         BIGINT REFERENCES dim_customers(customer_id),
@@ -52,7 +52,7 @@ CREATE OR REPLACE TABLE IF NOT EXISTS fact_orders (
 );
 
 -- 5. Fact Order Line Items (Item-level detail for basket/product analysis)
-CREATE OR REPLACE TABLE IF NOT EXISTS fact_order_items (
+CREATE TABLE IF NOT EXISTS fact_order_items (
     line_item_id        BIGINT PRIMARY KEY,
     merchant_id         BIGINT NOT NULL REFERENCES dim_merchants(merchant_id) ON DELETE CASCADE,
     order_id            BIGINT REFERENCES fact_orders(order_id) ON DELETE CASCADE,
@@ -64,8 +64,11 @@ CREATE OR REPLACE TABLE IF NOT EXISTS fact_order_items (
     line_total_net      NUMERIC(10, 2) NOT NULL
 );
 
--- 6. Fact Ad Spend (Meta Ads daily campaign performance)
-CREATE OR REPLACE TABLE IF NOT EXISTS fact_ad_spend_daily (
+-- 6. Fact Ad Spend (daily campaign performance for every ad channel:
+--    Meta, Google, TikTok, ... -- see etl/ad_spend.py).
+--    meta_reported_conv / meta_reported_rev hold the *platform-reported*
+--    conversions and revenue for whichever channel the row belongs to.
+CREATE TABLE IF NOT EXISTS fact_ad_spend_daily (
     spend_id            VARCHAR(64) PRIMARY KEY,
     merchant_id         BIGINT NOT NULL REFERENCES dim_merchants(merchant_id) ON DELETE CASCADE,
     spend_date          DATE NOT NULL,
@@ -76,7 +79,8 @@ CREATE OR REPLACE TABLE IF NOT EXISTS fact_ad_spend_daily (
     impressions         INT DEFAULT 0,
     clicks              INT DEFAULT 0,
     meta_reported_conv  INT DEFAULT 0,
-    meta_reported_rev   NUMERIC(10, 2) DEFAULT 0.00
+    meta_reported_rev   NUMERIC(10, 2) DEFAULT 0.00,
+    load_ts             TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
 );
 
 -- Create performance indexes for aggregation queries
@@ -85,7 +89,7 @@ CREATE INDEX IF NOT EXISTS idx_spend_date ON fact_ad_spend_daily(spend_date);
 CREATE INDEX IF NOT EXISTS idx_order_items_merchant ON fact_order_items (merchant_id);
 
 -- VIEWS 
-CREATE VIEW view_daily_summary AS
+CREATE OR REPLACE VIEW view_daily_summary AS
     WITH
     daily_shopify AS (
         SELECT
@@ -165,4 +169,4 @@ CREATE VIEW view_daily_summary AS
     daily_shopify s
     FULL JOIN daily_ads a ON s.order_date = a.spend_date
     ORDER BY
-    (COALESCE(s.order_date, a.spend_date)) DESC
+    (COALESCE(s.order_date, a.spend_date)) DESC;
