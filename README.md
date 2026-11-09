@@ -39,7 +39,7 @@ that matter: net sales, ad spend, contribution margin, blended MER and blended C
 | `fact_orders` | one row per order | Gross sales, discounts, refunds, shipping, fees. |
 | `fact_order_items` | one row per line item | Basket and product analysis. |
 | `fact_ad_spend_daily` | merchant × channel × campaign × day | Holds every ad platform, told apart by `channel`. |
-| `view_daily_summary` | one row per day | Net sales, ad spend, contribution margin, MER, CAC. |
+| `view_daily_summary` | one row per merchant per day (filter by `merchant_id`) | Net sales, ad spend, contribution margin, MER, CAC. |
 
 The full column-level glossary is in `docs/Database Object Glossary.xlsx`.
 

@@ -7,6 +7,7 @@ import json
 import os
 from datetime import datetime, timedelta, timezone
 from typing import List
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import requests
 
@@ -48,8 +49,10 @@ def fetch_meta_insights(start_date, end_date) -> List[dict]:
     api_version = os.getenv("META_API_VERSION", "v19.0")
 
     url = f"https://graph.facebook.com/{api_version}/{ad_account_id}/insights"
+    # Token goes in a header, never the URL: URLs end up in HTTPError
+    # messages, tracebacks and CI logs.
+    headers = {"Authorization": f"Bearer {access_token}"}
     params = {
-        "access_token": access_token,
         "level": "campaign",
         "time_range": json.dumps({"since": start_date.isoformat(), "until": end_date.isoformat()}),
         "time_increment": 1,  # daily breakdown
@@ -59,13 +62,36 @@ def fetch_meta_insights(start_date, end_date) -> List[dict]:
 
     rows: List[dict] = []
     while url:
-        response = requests.get(url, params=params, timeout=60)
-        response.raise_for_status()
+        response = requests.get(url, headers=headers, params=params, timeout=60)
+        if not response.ok:
+            # Build our own error: raise_for_status() would embed the URL.
+            # Meta puts a readable reason under {"error": {"message": ...}}.
+            try:
+                reason = response.json().get("error", {}).get("message")
+            except ValueError:
+                reason = None
+            raise RuntimeError(
+                f"Meta API error {response.status_code} "
+                f"(channel={META}, account={ad_account_id}): {reason or 'no details'}"
+            )
         payload = response.json()
         rows.extend(payload.get("data", []))
-        url = payload.get("paging", {}).get("next")
-        params = None  # the "next" URL already carries every parameter
+        url = _strip_access_token(payload.get("paging", {}).get("next"))
+        params = None  # the "next" URL already carries every other parameter
     return rows
+
+
+def _strip_access_token(url):
+    """Remove any access_token query param Meta echoes into paging URLs.
+
+    Auth is sent via the Authorization header, so the token is not needed in
+    the URL and must not leak into logs if a later page request fails.
+    """
+    if not url:
+        return url
+    parts = urlsplit(url)
+    query = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k != "access_token"]
+    return urlunsplit(parts._replace(query=urlencode(query)))
 
 
 def run(days_back: int = 7) -> int:

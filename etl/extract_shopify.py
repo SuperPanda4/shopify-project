@@ -1,34 +1,38 @@
+"""Shopify Admin API orders -> fact_orders.
+
+Run:  python -m etl.extract_shopify
+"""
 import os
 import requests
-import psycopg2
 from psycopg2.extras import execute_values
 from datetime import datetime, timedelta
-from dotenv import load_dotenv
 
-load_dotenv()
+# Shared helpers: DB connection from DATABASE_URL, tenant id from MERCHANT_ID.
+from etl.db import get_db_connection, get_merchant_id
 
 SHOPIFY_DOMAIN = os.getenv("SHOPIFY_STORE_DOMAIN")
 ACCESS_TOKEN = os.getenv("SHOPIFY_ADMIN_ACCESS_TOKEN")
 API_VERSION = os.getenv("SHOPIFY_API_VERSION", "2024-04")
-DATABASE_URL = os.getenv("DATABASE_URL")
 
 HEADERS = {
     "X-Shopify-Access-Token": ACCESS_TOKEN,
     "Content-Type": "application/json"
 }
 
-def get_db_connection():
-    return psycopg2.connect(DATABASE_URL)
-
 def extract_and_load_orders(days_back=7):
+    # Tenant this store belongs to. fact_orders.merchant_id is NOT NULL and
+    # every row must carry it, or the insert fails / data loses its tenant.
+    merchant_id = get_merchant_id()
+
     created_at_min = (datetime.utcnow() - timedelta(days=days_back)).isoformat()
     url = f"https://{SHOPIFY_DOMAIN}/admin/api/{API_VERSION}/orders.json?status=any&created_at_min={created_at_min}&limit=250"
-    
+
     conn = get_db_connection()
     cur = conn.cursor()
 
     while url:
-        response = requests.get(url, headers=HEADERS)
+        # timeout so a stalled Shopify call cannot hang the job forever
+        response = requests.get(url, headers=HEADERS, timeout=60)
         response.raise_for_status()
         data = response.json()
         orders = data.get("orders", [])
@@ -53,6 +57,7 @@ def extract_and_load_orders(days_back=7):
 
             order_records.append((
                 order["id"],
+                merchant_id,
                 customer_id,
                 order["created_at"],
                 order_date,
@@ -69,7 +74,7 @@ def extract_and_load_orders(days_back=7):
         # Upsert into PostgreSQL
         upsert_query = """
         INSERT INTO fact_orders (
-            order_id, customer_id, order_timestamp, order_date, 
+            order_id, merchant_id, customer_id, order_timestamp, order_date,
             financial_status, gross_sales, discount_amount, refund_amount, 
             tax_amount, shipping_collected, gateway_fee_est, is_first_order
         ) VALUES %s
