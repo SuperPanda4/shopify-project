@@ -6,5 +6,5 @@ __pycache__/
 *.pyc
 venv/
 .venv/
-# Env template kept local only (never committed); see README "Environment variables"
+# Env template kept local only (never committed)
 .env.example
