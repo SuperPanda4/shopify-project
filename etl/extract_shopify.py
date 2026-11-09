@@ -1,6 +1,14 @@
 """Shopify Admin API orders -> fact_orders.
 
 Run:  python -m etl.extract_shopify
+
+Required env vars (set in .env locally or GitHub Secrets in CI):
+  SHOPIFY_STORE_DOMAIN         e.g. my-store.myshopify.com
+  SHOPIFY_ADMIN_ACCESS_TOKEN   Admin API access token (read_orders scope)
+  MERCHANT_ID                  dim_merchants.merchant_id of this store (etl.db)
+  DATABASE_URL                 target Postgres (etl.db)
+Optional:
+  SHOPIFY_API_VERSION          defaults to 2024-04
 """
 import os
 import requests

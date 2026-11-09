@@ -1,6 +1,14 @@
 """Meta (Facebook/Instagram) Ads -> fact_ad_spend_daily.
 
 Run:  python -m etl.extract_meta [--days 30]
+
+Required env vars (set in .env locally or GitHub Secrets in CI):
+  META_ACCESS_TOKEN    system-user or long-lived token with the ads_read scope
+  META_AD_ACCOUNT_ID   ad account id in act_1234567890 form
+  MERCHANT_ID          dim_merchants.merchant_id this account belongs to (etl.db)
+  DATABASE_URL         target Postgres (etl.db)
+Optional:
+  META_API_VERSION     defaults to v19.0
 """
 import argparse
 import json

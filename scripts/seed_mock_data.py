@@ -1,3 +1,13 @@
+"""Create the schema and seed fake multi-tenant data into the test database.
+
+Run:  python scripts/seed_mock_data.py   (also nightly via .github/workflows/daily_seed.yml)
+
+Required env vars (set in .env locally or GitHub Secrets in CI):
+  TEST_DATABASE_URL   test Postgres to seed (repo secret used by daily_seed.yml)
+Fallback:
+  DATABASE_URL        used only if TEST_DATABASE_URL is unset. Never point this
+                      at production when running the seed.
+"""
 import os
 import random
 import psycopg2
