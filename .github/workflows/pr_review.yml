@@ -1,0 +1,124 @@
+# PR checks + AI code review.
+#
+# Runs on every PR to main:
+#   1. checks    - unit tests + deterministic rule guard (no AI, no DB, no secrets)
+#   2. ai-review - Claude reviews the diff using .claude/agents/pr-reviewer.md
+#                  and posts ONE comment with the 🚨 / ⚠️ / 💡 review.
+#                  The job fails when the verdict is BLOCK.
+#
+# Setup (once):
+#   - Install the Claude GitHub App on this repo: https://github.com/apps/claude
+#   - Add repo secret ANTHROPIC_API_KEY (Settings -> Secrets and variables -> Actions).
+# The reviewer never gets DATABASE_URL / TEST_DATABASE_URL: it cannot touch any DB.
+
+name: PR Review
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+
+# One run per PR; a new push cancels the old run (saves API cost).
+concurrency:
+  group: pr-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      # Offline tests only (no network, no DB).
+      - name: Unit tests
+        env:
+          PYTHONPATH: .
+        run: python -m unittest discover -s tests -p "test_*.py" -v
+
+      # Tenant FKs, ON CONFLICT upserts, hardcoded secrets (docs/rules.md).
+      - name: Rule guard
+        run: python scripts/check_schema_rules.py
+
+  ai-review:
+    needs: checks
+    # Skip drafts, and PRs from forks (they get no secrets).
+    if: >-
+      github.event.pull_request.draft == false &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read        # read code + diff
+      pull-requests: write  # post the review comment
+      id-token: write       # used by claude-code-action for auth
+    env:
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      # Hidden marker so the gate step finds this bot's comment.
+      MARKER: '<!-- pr-reviewer -->'
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # full history so git diff main...HEAD works
+
+      - name: Claude review
+        uses: anthropics/claude-code-action@v1
+        env:
+          # Lets the allowed `gh pr view/diff/comment` calls authenticate.
+          GH_TOKEN: ${{ github.token }}
+        with:
+          # Auth: Claude GitHub App (via id-token above) + Anthropic API key.
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          # Model pinned for repeatable reviews. Swap to claude-sonnet-5-5 to cut cost.
+          # Tools: read-only code access + gh read commands + ONE way to write (gh pr comment).
+          claude_args: >-
+            --model claude-opus-5-5
+            --max-turns 30
+            --allowedTools "Read,Grep,Glob,Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr comment:*)"
+          prompt: |
+            REPO: ${{ github.repository }}
+            PR NUMBER: ${{ env.PR_NUMBER }}
+
+            Read .claude/agents/pr-reviewer.md. Its body (after the frontmatter) is
+            your full review brief: follow it exactly, including every hard limit.
+
+            Review PR ${{ env.PR_NUMBER }} (use `gh pr diff ${{ env.PR_NUMBER }}`).
+
+            CI exception to the "never comment on GitHub" limit: when the review is
+            done, post it exactly ONCE with
+              gh pr comment ${{ env.PR_NUMBER }} --body-file <file>   (or --body)
+            The comment MUST start with these two lines, exactly:
+              ${{ env.MARKER }}
+              VERDICT: BLOCK   |   VERDICT: CHANGES   |   VERDICT: APPROVE
+            (pick one: BLOCK if any 🚨 finding, CHANGES if only ⚠️, else APPROVE),
+            then the review in the brief's format. Post nothing else.
+
+      # Fail the check when the reviewer says BLOCK, so 🚨 findings stop the merge.
+      - name: Gate on verdict
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          body=$(gh pr view "$PR_NUMBER" --json comments \
+            --jq "[.comments[] | select(.body | startswith(\"$MARKER\"))] | last | .body // \"\"")
+          if [ -z "$body" ]; then
+            echo "::error::AI reviewer posted no review comment"
+            exit 1
+          fi
+          verdict=$(printf '%s\n' "$body" | grep -m1 -o 'VERDICT: [A-Z]*' || true)
+          echo "Reviewer verdict: ${verdict:-none}"
+          if [ "$verdict" = "VERDICT: BLOCK" ]; then
+            echo "::error::AI reviewer found 🚨 blockers - see the PR comment"
+            exit 1
+          fi

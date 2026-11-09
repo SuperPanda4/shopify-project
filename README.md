@@ -25,7 +25,7 @@ that matter: net sales, ad spend, contribution margin, blended MER and blended C
 ├── docs/
 │   └── Database Object Glossary.xlsx
 ├── .github/workflows/daily_seed.yml   # Nightly mock-data seed (02:00 UTC)
-├── .env.example
+├── .github/workflows/pr_review.yml    # PR checks: tests, rule guard, AI review
 └── requirements.txt
 ```
 
@@ -76,8 +76,21 @@ To add another platform (Pinterest, Snapchat, ...), write a
 python -m venv .venv
 source .venv/bin/activate        # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
-cp .env.example .env             # then fill in the values
 ```
+
+Create a `.env` file in the repo root (it is git-ignored) with the variables
+below. No env file of any kind is committed to the repo.
+
+### Environment variables
+
+| Group | Variables |
+|---|---|
+| Database (Neon Postgres) | `DATABASE_URL`, `TEST_DATABASE_URL` |
+| Tenant | `MERCHANT_ID` (the `dim_merchants.merchant_id` the API credentials belong to) |
+| Shopify | `SHOPIFY_STORE_DOMAIN`, `SHOPIFY_ADMIN_ACCESS_TOKEN`, `SHOPIFY_API_VERSION` |
+| Meta Ads | `META_ACCESS_TOKEN`, `META_AD_ACCOUNT_ID`, `META_API_VERSION` |
+| Google Ads | `GOOGLE_ADS_DEVELOPER_TOKEN`, `GOOGLE_ADS_CLIENT_ID`, `GOOGLE_ADS_CLIENT_SECRET`, `GOOGLE_ADS_REFRESH_TOKEN`, `GOOGLE_ADS_CUSTOMER_ID`, `GOOGLE_ADS_LOGIN_CUSTOMER_ID`, `GOOGLE_ADS_API_VERSION`; optional `GOOGLE_ADS_API_BASE_URL`, `GOOGLE_OAUTH_TOKEN_URL` |
+| TikTok Ads | `TIKTOK_ACCESS_TOKEN`, `TIKTOK_ADVERTISER_ID`; optional `TIKTOK_API_BASE_URL` (sandbox: `https://sandbox-ads.tiktok.com`), `TIKTOK_CONVERSION_METRIC`, `TIKTOK_REVENUE_METRIC` |
 
 Create the schema with `sql/tables.sql`. Running the seed script also creates it.
 
