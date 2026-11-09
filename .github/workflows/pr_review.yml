@@ -8,7 +8,8 @@
 #
 # Setup (once):
 #   - Install the Claude GitHub App on this repo: https://github.com/apps/claude
-#   - Add repo secret ANTHROPIC_API_KEY (Settings -> Secrets and variables -> Actions).
+#   - Run `claude setup-token` (Pro/Max plan) and add the result as repo secret
+#     CLAUDE_CODE_OAUTH_TOKEN (Settings -> Secrets and variables -> Actions).
 # The reviewer never gets DATABASE_URL / TEST_DATABASE_URL: it cannot touch any DB.
 
 name: PR Review
@@ -79,8 +80,9 @@ jobs:
           # Lets the allowed `gh pr view/diff/comment` calls authenticate.
           GH_TOKEN: ${{ github.token }}
         with:
-          # Auth: Claude GitHub App (via id-token above) + Anthropic API key.
-          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          # Auth: Claude GitHub App (via id-token above) + Claude subscription
+          # token from `claude setup-token` (uses plan limits, no API billing).
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           # Model pinned for repeatable reviews. Swap to claude-sonnet-5-5 to cut cost.
           # Tools: read-only code access + gh read commands + ONE way to write (gh pr comment).
           claude_args: >-
