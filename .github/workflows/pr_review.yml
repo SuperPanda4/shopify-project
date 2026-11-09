@@ -115,6 +115,14 @@ jobs:
           body=$(gh pr view "$PR_NUMBER" --json comments \
             --jq "[.comments[] | select(.body | startswith(\"$MARKER\"))] | last | .body // \"\"")
           if [ -z "$body" ]; then
+            # claude-code-action skips itself (security check) when this PR
+            # changes the workflow file vs main. Expected on the PR that adds
+            # or edits the workflow: warn, don't fail. Review runs after merge.
+            git fetch -q origin "${{ github.event.pull_request.base.ref }}"
+            if ! git diff --quiet FETCH_HEAD -- .github/workflows/pr_review.yml; then
+              echo "::warning::AI review skipped: this PR changes pr_review.yml (action only runs when it matches main). It will run on PRs after this merges."
+              exit 0
+            fi
             echo "::error::AI reviewer posted no review comment"
             exit 1
           fi
