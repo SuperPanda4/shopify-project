@@ -69,14 +69,23 @@ Create a `.env` file in the repo root and fill in the variables from
 commit it, or any other env file.
 
 **Create the schema**
+
+Run `sql/tables.sql` against your database. It is safe to re-run
+(`IF NOT EXISTS` / `CREATE OR REPLACE`).
+
+**(Optional) Seed fake data into the TEST database**
+
+> ⚠️ Set `TEST_DATABASE_URL` first. If it is unset, the seed script falls back
+> to `DATABASE_URL` and would write fake data into that database.
+
 ```bash
 python scripts/seed_mock_data.py   # creates tables + seeds fake data into TEST_DATABASE_URL
 ```
-Or run `sql/tables.sql` against your database directly.
 
 ### Running the pipelines
 
-All pipelines run from the repo root as modules. Each ad connector takes `--days` (default 30):
+All pipelines run from the repo root as modules. Each ad connector takes `--days`
+(default 30). Shopify always syncs the last 30 days.
 
 ```bash
 python -m etl.extract_shopify
