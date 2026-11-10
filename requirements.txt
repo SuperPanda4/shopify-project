@@ -3,6 +3,7 @@ charset-normalizer==3.5.1
 Faker==40.37.0
 idna==3.19
 psycopg2-binary==2.9.12
+pytest==8.3.5
 python-dotenv==1.2.3
 requests==2.34.2
 tzdata==2026.3
