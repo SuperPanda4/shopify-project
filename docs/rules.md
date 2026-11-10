@@ -27,3 +27,6 @@ These rules must be consulted before every action in this repository.
 * **Explicit Permission Required:** Never create a new file or script automatically. Always ask for the user's explicit permission before generating or writing a new file to the workspace.
 * **Justification & Utility Summary:** When proposing a new file, accompany the request with a clear text summary explaining **why** it is needed, its core **utility**, and how it integrates into the architecture.
 * **Inline Comments:** All files or scripts must be thoroughly documented with descriptive comments explaining logic blocks, variables, and schema dependencies.
+
+## 6. PR Review Policy
+* **Permission Before Applying Suggestions:** Before applying any PR reviewer suggestions (human or automated), ask for the user's explicit permission.

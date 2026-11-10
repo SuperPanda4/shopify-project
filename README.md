@@ -19,7 +19,7 @@ that matter: net sales, ad spend, contribution margin, blended MER and blended C
 - **Unified ad spend**: Meta, Google Ads and TikTok are normalized into one table, `fact_ad_spend_daily`, told apart by `channel`.
 - **Profit metrics**: `view_daily_summary` gives net sales, ad spend, contribution margin, blended MER and blended CAC per merchant per day.
 - **Idempotent loads**: every write is an upsert (`ON CONFLICT ... DO UPDATE`), so re-running a sync never duplicates rows.
-- **Test data**: a seed script creates the schema and fills the test DB with fake multi-tenant data, nightly via GitHub Actions.
+- **Test data**: a seed script creates the tables and fills the test DB with fake multi-tenant data, nightly via GitHub Actions. Run `sql/tables.sql` for the full schema, including `view_daily_summary`.
 - **Automated PR review**: every pull request runs unit tests, a rule guard (tenant FKs, upserts, secrets) and an AI code review by Claude.
 
 ---
@@ -32,7 +32,7 @@ that matter: net sales, ad spend, contribution margin, blended MER and blended C
 - **HTTP client:** `requests`
 - **Config:** `python-dotenv` (`.env` file)
 - **Test data:** `Faker`
-- **Testing:** `unittest` (pytest-compatible)
+- **Testing:** `pytest`
 - **Data sources:** Shopify Admin API, Meta Marketing API, Google Ads API (REST + GAQL), TikTok Business API
 - **CI/CD:** GitHub Actions (nightly seed, PR checks)
 - **AI code review:** Claude via `anthropics/claude-code-action`
@@ -79,7 +79,7 @@ Run `sql/tables.sql` against your database. It is safe to re-run
 > to `DATABASE_URL` and would write fake data into that database.
 
 ```bash
-python scripts/seed_mock_data.py   # creates tables + seeds fake data into TEST_DATABASE_URL
+python scripts/seed_mock_data.py   # creates tables (not view_daily_summary) + seeds fake data into TEST_DATABASE_URL
 ```
 
 ### Running the pipelines
@@ -113,7 +113,8 @@ python -m etl.extract_tiktok --days 30
 ├── sql/
 │   └── tables.sql                # Schema: dims, facts, indexes, view_daily_summary
 ├── tests/
-│   └── test_ad_spend_normalize.py
+│   ├── test_ad_spend_normalize.py
+│   └── test_extract_shopify.py   # Guest-checkout regression tests (offline)
 ├── docs/
 │   ├── rules.md                  # Project rules (also read by the AI reviewer)
 │   └── Database Object Glossary.xlsx
@@ -263,7 +264,7 @@ advertiser ID.
 Offline unit tests (no network, no database):
 
 ```bash
-python -m unittest discover -s tests -p "test_*.py"
+python -m pytest tests -v
 ```
 
 Rule guard (tenant FKs, `ON CONFLICT` upserts, hardcoded secrets, committed env files):
@@ -278,11 +279,15 @@ python scripts/check_schema_rules.py
 
 | Workflow | Trigger | What it does |
 |---|---|---|
-| `pr_review.yml` | Every PR to `main` | 1. Unit tests → 2. Rule guard → 3. Claude reviews the diff with `.claude/agents/pr-reviewer.md` and posts a 🚨 / ⚠️ / 💡 comment. A `VERDICT: BLOCK` fails the check. |
+| `pr_review.yml` | Every PR to `main` | 1. Unit tests → 2. Rule guard → 3. Claude reviews the diff with `.claude/agents/pr-reviewer.md` (always the copy on `main`) and posts a 🚨 / ⚠️ / 💡 comment. A `VERDICT: BLOCK` fails the check. |
 | `daily_seed.yml` | Nightly 02:00 UTC, or by hand | Reseeds the **test** database with fake data |
 
 > The AI review step skips itself on a PR that changes `pr_review.yml`, as a
 > safety check. It runs again on the next PR after the change is merged.
+>
+> The review brief is protected the same way: CI always loads
+> `.claude/agents/pr-reviewer.md` from `main`, so a PR cannot weaken the rules
+> it is judged by. Changes to the brief take effect after they merge.
 
 ---
 
@@ -296,7 +301,7 @@ python scripts/check_schema_rules.py
    - Every write is an idempotent upsert (`ON CONFLICT ... DO UPDATE`)
    - Parameterized SQL only. No secrets in code or committed files
    - Never run against production. Use `TEST_DATABASE_URL`
-4. **Run the checks locally:** unit tests + `python scripts/check_schema_rules.py`
+4. **Run the checks locally:** `python -m pytest tests -v` + `python scripts/check_schema_rules.py`
 5. **Open a pull request to `main`**, then address the AI review comment before merging.
 
 ---

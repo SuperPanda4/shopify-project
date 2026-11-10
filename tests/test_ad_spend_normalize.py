@@ -1,6 +1,6 @@
 """Offline tests: each connector's sample JSON -> the same unified row shape.
 
-Run:  python -m unittest discover tests
+Run:  python -m pytest tests -v
 """
 import unittest
 from datetime import date

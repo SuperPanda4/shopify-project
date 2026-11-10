@@ -1,10 +1,13 @@
 # Environment variables / API keys
 .env
+# Any other env file (.env.local, .env.prod, .env.test, ...) is blocked locally too;
+# scripts/check_schema_rules.py also catches tracked env files in CI.
+.env.*
+# Env template kept local only (never committed); see README "Environment Variables"
+.env.example
 
 # Python cache & virtual environment
 __pycache__/
 *.pyc
 venv/
 .venv/
-# Env template kept local only (never committed); see README "Environment Variables"
-.env.example

@@ -42,7 +42,12 @@ def extract_and_load_orders(days_back=7):
 
         order_records = []
         for order in orders:
-            customer_id = order.get("customer", {}).get("id") if order.get("customer") else None
+            # Guest checkouts arrive as "customer": null. order.get("customer", {})
+            # would then return None (the key exists), so `or {}` normalizes both
+            # "missing" and "null" to an empty dict and the sync never crashes.
+            # A guest order loads with customer_id = NULL (allowed by fact_orders).
+            customer = order.get("customer") or {}
+            customer_id = customer.get("id")
             order_date = order["created_at"][:10]
             gross_sales = float(order.get("total_line_items_price", 0.00))
             discount_amount = float(order.get("total_discounts", 0.00))
@@ -53,7 +58,9 @@ def extract_and_load_orders(days_back=7):
             total_price = float(order.get("total_price", 0.00))
             est_fee = round((total_price * 0.029) + 0.30, 2) if total_price > 0 else 0.00
             
-            is_first_order = order.get("customer", {}).get("orders_count", 1) == 1
+            # Uses the null-safe `customer` dict above. A guest has no order
+            # history, so orders_count defaults to 1 and the order counts as first.
+            is_first_order = customer.get("orders_count", 1) == 1
 
             order_records.append((
                 order["id"],
