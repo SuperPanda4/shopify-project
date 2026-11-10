@@ -6,7 +6,7 @@ Docs: https://developers.google.com/google-ads/api/docs/reporting/overview
 
 Run:  python -m etl.extract_google_ads [--days 30]
 
-Required env vars (see README "Environment variables"):
+Required env vars (see README "Environment Variables"):
   GOOGLE_ADS_DEVELOPER_TOKEN   from the Google Ads API Center of your manager account
   GOOGLE_ADS_CLIENT_ID         OAuth2 client (Google Cloud console)
   GOOGLE_ADS_CLIENT_SECRET

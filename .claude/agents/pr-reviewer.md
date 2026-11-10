@@ -76,9 +76,9 @@ cursor is created in `etl/db.py`.
 
 ## 3. Code quality & security
 - No hardcoded secrets, tokens, DB URLs or account ids. Config comes from env
-  vars (the README "Environment variables" table lists them). New env vars
-  must be added to that table. No env file (`.env`, `.env.example`, etc.) may
-  be committed: flag any as a blocker.
+  vars (the README "Environment Variables" tables list them). New env vars
+  must be added to those tables. No env file (`.env`, `.env.example`, etc.)
+  may be committed: flag any as a blocker.
 - SQL is parameterized (`%s` placeholders, `execute_values`,
   `psycopg2.sql.Identifier` for identifiers). Any f-string / `.format()` / `+`
   building SQL with values is a blocker.
