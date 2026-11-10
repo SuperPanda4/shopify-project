@@ -9,7 +9,7 @@ advertiser's own spend, so it can't feed this table.
 
 Run:  python -m etl.extract_tiktok [--days 30]
 
-Required env vars (set in .env locally or GitHub Secrets in CI):
+Required env vars (see README "Environment Variables"):
   TIKTOK_ACCESS_TOKEN    long-lived token from your TikTok for Business developer app
   TIKTOK_ADVERTISER_ID   the ad account to report on
 Optional:
