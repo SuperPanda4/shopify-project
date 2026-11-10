@@ -1,35 +1,132 @@
 # Shopify Profit Analytics
 
+![Python](https://img.shields.io/badge/Python-3.11-3776AB?logo=python&logoColor=white)
+![PostgreSQL](https://img.shields.io/badge/PostgreSQL-Neon-4169E1?logo=postgresql&logoColor=white)
+![GitHub Actions](https://img.shields.io/badge/CI-GitHub%20Actions-2088FF?logo=githubactions&logoColor=white)
+![Claude](https://img.shields.io/badge/AI%20Review-Claude-D97757?logo=anthropic&logoColor=white)
+
 A small multi-tenant data warehouse for Shopify merchants. It pulls orders from
 Shopify and daily ad spend from Meta, Google Ads and TikTok into a
 **Neon Postgres** database. A summary view then computes the daily numbers
 that matter: net sales, ad spend, contribution margin, blended MER and blended CAC.
 
-## Repository layout
+---
+
+## Features
+
+- **Multi-tenant by design**: every table carries `merchant_id` with a cascading FK to `dim_merchants`, and every view is scoped per merchant.
+- **Shopify orders**: Admin API sync into `fact_orders`, with an estimated payment-gateway fee.
+- **Unified ad spend**: Meta, Google Ads and TikTok are normalized into one table, `fact_ad_spend_daily`, told apart by `channel`.
+- **Profit metrics**: `view_daily_summary` gives net sales, ad spend, contribution margin, blended MER and blended CAC per merchant per day.
+- **Idempotent loads**: every write is an upsert (`ON CONFLICT ... DO UPDATE`), so re-running a sync never duplicates rows.
+- **Test data**: a seed script creates the schema and fills the test DB with fake multi-tenant data, nightly via GitHub Actions.
+- **Automated PR review**: every pull request runs unit tests, a rule guard (tenant FKs, upserts, secrets) and an AI code review by Claude.
+
+---
+
+## Tech Stack
+
+- **Language:** Python 3.11
+- **Database:** PostgreSQL on Neon
+- **DB driver:** `psycopg2` (`execute_values` for bulk upserts)
+- **HTTP client:** `requests`
+- **Config:** `python-dotenv` (`.env` file)
+- **Test data:** `Faker`
+- **Testing:** `unittest` (pytest-compatible)
+- **Data sources:** Shopify Admin API, Meta Marketing API, Google Ads API (REST + GAQL), TikTok Business API
+- **CI/CD:** GitHub Actions (nightly seed, PR checks)
+- **AI code review:** Claude via `anthropics/claude-code-action`
+
+---
+
+## Quick Start
+
+### Prerequisites
+
+- Python 3.11+
+- A Postgres database (Neon recommended): one for **test**, one for production
+- API credentials for the sources you want to sync (see [API Credentials](#api-credentials))
+
+### Installation
+
+**Clone the repository**
+```bash
+git clone https://github.com/SuperPanda4/shopify-project.git
+cd shopify-project
+```
+
+**Create a virtual environment and install dependencies**
+```bash
+python -m venv .venv
+source .venv/bin/activate        # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+```
+
+**Environment setup**
+
+Create a `.env` file in the repo root and fill in the variables from
+[Environment Variables](#environment-variables). `.env` is git-ignored. Never
+commit it, or any other env file.
+
+**Create the schema**
+```bash
+python scripts/seed_mock_data.py   # creates tables + seeds fake data into TEST_DATABASE_URL
+```
+Or run `sql/tables.sql` against your database directly.
+
+### Running the pipelines
+
+All pipelines run from the repo root as modules. Each ad connector takes `--days` (default 30):
+
+```bash
+python -m etl.extract_shopify
+python -m etl.extract_meta --days 30
+python -m etl.extract_google_ads --days 30
+python -m etl.extract_tiktok --days 30
+```
+
+---
+
+## Repository Structure
 
 ```
 .
 ├── etl/                          # Extract-and-load pipelines
 │   ├── db.py                     # DB connection + MERCHANT_ID helper
 │   ├── ad_spend.py               # Shared ad-spend model + upsert into fact_ad_spend_daily
-│   ├── extract_shopify.py        # Shopify Admin API  -> fact_orders
-│   ├── extract_meta.py           # Meta Marketing API -> fact_ad_spend_daily
-│   ├── extract_google_ads.py     # Google Ads API     -> fact_ad_spend_daily
+│   ├── extract_shopify.py        # Shopify Admin API   -> fact_orders
+│   ├── extract_meta.py           # Meta Marketing API  -> fact_ad_spend_daily
+│   ├── extract_google_ads.py     # Google Ads API      -> fact_ad_spend_daily
 │   └── extract_tiktok.py         # TikTok Business API -> fact_ad_spend_daily
 ├── scripts/
-│   └── seed_mock_data.py         # Creates tables + seeds fake data into the test DB
+│   ├── seed_mock_data.py         # Creates tables + seeds fake data into the test DB
+│   └── check_schema_rules.py     # CI rule guard: tenant FKs, upserts, secrets, env files
 ├── sql/
 │   └── tables.sql                # Schema: dims, facts, indexes, view_daily_summary
 ├── tests/
 │   └── test_ad_spend_normalize.py
 ├── docs/
+│   ├── rules.md                  # Project rules (also read by the AI reviewer)
 │   └── Database Object Glossary.xlsx
-├── .github/workflows/daily_seed.yml   # Nightly mock-data seed (02:00 UTC)
-├── .github/workflows/pr_review.yml    # PR checks: tests, rule guard, AI review
+├── .claude/agents/pr-reviewer.md # AI code-review brief
+├── .github/workflows/
+│   ├── daily_seed.yml            # Nightly mock-data seed (02:00 UTC)
+│   └── pr_review.yml             # PR checks: tests, rule guard, AI review
 └── requirements.txt
 ```
 
-## Data model
+---
+
+## Architecture Overview
+
+```
+Shopify ─┐
+Meta ────┤   etl/extract_*.py      ┌──────────── Neon Postgres ─────────────┐
+Google ──┼─► normalize + upsert ─► │ dim_* + fact_*  ─►  view_daily_summary │
+TikTok ──┘   (tagged merchant_id)  └────────────────────────────────────────┘
+```
+
+### Data model
 
 | Object | Grain | Notes |
 |---|---|---|
@@ -39,11 +136,11 @@ that matter: net sales, ad spend, contribution margin, blended MER and blended C
 | `fact_orders` | one row per order | Gross sales, discounts, refunds, shipping, fees. |
 | `fact_order_items` | one row per line item | Basket and product analysis. |
 | `fact_ad_spend_daily` | merchant × channel × campaign × day | Holds every ad platform, told apart by `channel`. |
-| `view_daily_summary` | one row per merchant per day (filter by `merchant_id`) | Net sales, ad spend, contribution margin, MER, CAC. |
+| `view_daily_summary` | one row per merchant per day | Net sales, ad spend, contribution margin, MER, CAC. Always filter by `merchant_id`. |
 
 The full column-level glossary is in `docs/Database Object Glossary.xlsx`.
 
-## One table for all ad platforms
+### One table for all ad platforms
 
 Every ad network reports the same core metrics: **cost, impressions, clicks,
 and platform-attributed conversions and revenue**. Each connector only
@@ -69,3 +166,140 @@ translates its own JSON into an `AdSpendRow` (`etl/ad_spend.py`). The shared
 To add another platform (Pinterest, Snapchat, ...), write a
 `fetch_*` + `normalize_*` pair that returns `AdSpendRow`s and call
 `upsert_ad_spend()`.
+
+---
+
+## Environment Variables
+
+Set these in your `.env` file.
+
+### Core
+
+| Variable | Required | Description |
+|---|---|---|
+| `DATABASE_URL` | ✅ | Postgres connection string the ETL jobs write to |
+| `TEST_DATABASE_URL` | ✅ for seeding | Test Postgres used by the seed script and `daily_seed.yml`. If unset, the seed script falls back to `DATABASE_URL`, so always set it. |
+| `MERCHANT_ID` | ✅ | `dim_merchants.merchant_id` that the API credentials below belong to |
+
+### Shopify
+
+| Variable | Required | Description |
+|---|---|---|
+| `SHOPIFY_STORE_DOMAIN` | ✅ | e.g. `my-store.myshopify.com` |
+| `SHOPIFY_ADMIN_ACCESS_TOKEN` | ✅ | Admin API access token |
+| `SHOPIFY_API_VERSION` | | Default `2024-04` |
+
+### Meta Ads
+
+| Variable | Required | Description |
+|---|---|---|
+| `META_ACCESS_TOKEN` | ✅ | System-user or long-lived token with `ads_read` |
+| `META_AD_ACCOUNT_ID` | ✅ | `act_...` form |
+| `META_API_VERSION` | | Default `v19.0` |
+
+### Google Ads
+
+| Variable | Required | Description |
+|---|---|---|
+| `GOOGLE_ADS_DEVELOPER_TOKEN` | ✅ | From API Center in a Google Ads manager account |
+| `GOOGLE_ADS_CLIENT_ID` | ✅ | OAuth2 client (Google Cloud console) |
+| `GOOGLE_ADS_CLIENT_SECRET` | ✅ | OAuth2 client secret |
+| `GOOGLE_ADS_REFRESH_TOKEN` | ✅ | OAuth2 refresh token with the `adwords` scope |
+| `GOOGLE_ADS_CUSTOMER_ID` | ✅ | Ad account to report on, digits only |
+| `GOOGLE_ADS_LOGIN_CUSTOMER_ID` | | Manager (MCC) account ID, if access is via an MCC |
+| `GOOGLE_ADS_API_VERSION` | | Default `v26`; versions sunset about a year after release |
+| `GOOGLE_ADS_API_BASE_URL` | | Default `https://googleads.googleapis.com` |
+| `GOOGLE_OAUTH_TOKEN_URL` | | Default `https://oauth2.googleapis.com/token` |
+
+### TikTok Ads
+
+| Variable | Required | Description |
+|---|---|---|
+| `TIKTOK_ACCESS_TOKEN` | ✅ | Long-lived Business API access token |
+| `TIKTOK_ADVERTISER_ID` | ✅ | Advertiser account ID |
+| `TIKTOK_API_BASE_URL` | | Default production; sandbox: `https://sandbox-ads.tiktok.com` |
+| `TIKTOK_CONVERSION_METRIC` | | Default `complete_payment` |
+| `TIKTOK_REVENUE_METRIC` | | Default `total_complete_payment_rate` |
+
+---
+
+## API Credentials
+
+### Google Ads
+Reporting docs: [Google Ads API Reporting Overview](https://developers.google.com/google-ads/api/docs/reporting/overview).
+1. A **developer token** from API Center in a Google Ads *manager* account. A
+   test-access token works only on test accounts. Production data needs Basic access.
+2. An OAuth2 **client ID / secret** from a Google Cloud project with the Google Ads API enabled.
+3. A **refresh token** for the `https://www.googleapis.com/auth/adwords` scope.
+4. If you get access through a manager account, also set `GOOGLE_ADS_LOGIN_CUSTOMER_ID`.
+
+### TikTok
+Uses the **TikTok Business (Marketing) API** endpoint
+`/open_api/v1.3/report/integrated/get/`. You need a TikTok for Business
+developer app approved for reporting, plus a long-lived access token and the
+advertiser ID.
+
+> The Research API endpoint `/v2/research/adlib/ad/report/` is TikTok's
+> public ad library for researchers. It does not return your own spend or
+> conversions, so it can't feed this table.
+
+### Meta
+`META_ACCESS_TOKEN` must be a system-user or long-lived token with the
+`ads_read` permission.
+
+---
+
+## Testing
+
+Offline unit tests (no network, no database):
+
+```bash
+python -m unittest discover -s tests -p "test_*.py"
+```
+
+Rule guard (tenant FKs, `ON CONFLICT` upserts, hardcoded secrets, committed env files):
+
+```bash
+python scripts/check_schema_rules.py
+```
+
+---
+
+## Continuous Integration (CI)
+
+| Workflow | Trigger | What it does |
+|---|---|---|
+| `pr_review.yml` | Every PR to `main` | 1. Unit tests → 2. Rule guard → 3. Claude reviews the diff with `.claude/agents/pr-reviewer.md` and posts a 🚨 / ⚠️ / 💡 comment. A `VERDICT: BLOCK` fails the check. |
+| `daily_seed.yml` | Nightly 02:00 UTC, or by hand | Reseeds the **test** database with fake data |
+
+> The AI review step skips itself on a PR that changes `pr_review.yml`, as a
+> safety check. It runs again on the next PR after the change is merged.
+
+---
+
+## Contributing
+
+1. **Read the rules** in [`docs/rules.md`](docs/rules.md). The AI reviewer checks against them.
+2. **Create a branch:** `git checkout -b feat/your-feature-name`
+3. **Follow the project rules:**
+   - Every new table gets `merchant_id ... REFERENCES dim_merchants(merchant_id) ON DELETE CASCADE`
+   - Every query is filtered or partitioned by `merchant_id`
+   - Every write is an idempotent upsert (`ON CONFLICT ... DO UPDATE`)
+   - Parameterized SQL only. No secrets in code or committed files
+   - Never run against production. Use `TEST_DATABASE_URL`
+4. **Run the checks locally:** unit tests + `python scripts/check_schema_rules.py`
+5. **Open a pull request to `main`**, then address the AI review comment before merging.
+
+---
+
+## Roadmap
+
+- [x] Shopify order sync with `merchant_id`
+- [x] Google Ads connector
+- [x] TikTok connector
+- [x] Automated PR review (tests, rule guard, Claude)
+- [ ] Live-test all connectors
+- [ ] Retry/backoff on 429/5xx for all connectors
+- [ ] Composite `(merchant_id, date)` indexes on fact tables
+- [ ] Schedule the ad-platform syncs in GitHub Actions
+- [ ] Optional: rename `meta_reported_*` to `platform_reported_*`
