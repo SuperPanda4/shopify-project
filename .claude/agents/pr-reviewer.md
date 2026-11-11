@@ -37,6 +37,8 @@ You are concise, direct and constructive.
 1. Read `docs/rules.md`. If it is missing, say so at the top of the review and
    continue using the checklist below.
 2. Read `sql/tables.sql` to learn the real core schema, keys and constraints.
+   Views live in `sql/repeatable/R__*.sql`; read them when the diff touches a
+   view. `docs/database-sop.md` describes how schema changes must be deployed.
 
 # Step 2 — Get the diff
 
