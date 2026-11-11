@@ -111,9 +111,14 @@ psql "$TEST_DATABASE_URL" -v ON_ERROR_STOP=1 --single-transaction -f sql/repeata
 
 ### Production: always a manual deploy
 
-Production (`PROD_DATABASE_URL`) is deployed **by hand**, and only after the
-same files have run cleanly on the test DB. No automation writes to
-production.
+Production (`PROD_DATABASE_URL`) is deployed **by hand, by a person**, and
+only after the same files have run cleanly on the test DB.
+
+> **Approved exception to rules.md §1.** Rules.md §1 forbids modifying the
+> production database. A manual production schema deploy, run by the project
+> owner following this section, is the **only** approved exception. AI
+> agents and CI/CD workflows **never** run it, no script targets production
+> by default, and no workflow gets the production secret.
 
 1. Take a backup or snapshot of production first. On Neon, create a branch
    from production as a restore point.
@@ -266,13 +271,25 @@ sql/
 
 ```sql
 -- Adds the order's currency (multi-currency stores). Existing rows keep their
--- data; the new column starts as the merchant default via DEFAULT.
--- No BEGIN/COMMIT: the runner wraps the file in a transaction.
-ALTER TABLE fact_orders ADD COLUMN currency VARCHAR(3) NOT NULL DEFAULT 'USD';
+-- data and are filled from THEIR merchant's currency, never from a hardcoded
+-- default such as 'USD' (that would mislabel every non-USD merchant's orders).
+-- No BEGIN/COMMIT: the runner wraps the whole file in ONE transaction.
+-- 1. Add the column as nullable, so existing rows may be empty for a moment.
+ALTER TABLE fact_orders ADD COLUMN currency VARCHAR(3);
+-- 2. Backfill each order from its own merchant (joined on the tenant key).
+UPDATE fact_orders o
+   SET currency = m.currency
+  FROM dim_merchants m
+ WHERE m.merchant_id = o.merchant_id;
+-- 3. Only now make it required. If any merchant has no currency, this step
+--    fails and the whole transaction rolls back: nothing is half-applied.
+ALTER TABLE fact_orders ALTER COLUMN currency SET NOT NULL;
 ```
 
 `ALTER TABLE ... ADD COLUMN` keeps every existing row. Then update the ETL to
-fill the new column.
+fill the new column for new orders. On a very large table the `UPDATE`
+rewrites every row and holds locks while it runs, so do it in a maintenance
+window, or in batches.
 
 #### Example 2: change indexes (the agreed `(merchant_id, date)` change)
 

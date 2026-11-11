@@ -43,6 +43,9 @@ These tasks run once, when the first real merchant data goes live.
 - [ ] **Runner unit tests.** Add `tests/test_migrate.py` for the
   offline planning logic: ordering, edited/missing `V` file, duplicate
   versions, `BEGIN`/`COMMIT` rejection, CRLF checksum, statement split.
+- [ ] Extend `scripts/check_schema_rules.py` `DDL_FILES` to also scan
+  `sql/repeatable/*.sql` (it already scans `sql/migrations/*.sql`), in case a
+  table is ever created there.
 - [ ] Update README and `database-sop.md` §1 to say the project is in the
   post-launch phase.
 
@@ -118,6 +121,10 @@ After launch, each becomes its own `V` file.
   the views.
 - [ ] **Partitioning.** Partition the fact tables by month once row counts
   justify it.
+- [ ] **Drop the `ORDER BY` from `view_daily_summary`.** It sorts every
+  tenant's rows on each query, even when a consumer filters by
+  `merchant_id`. First check that no consumer relies on the order. Then
+  remove it and let consumers add `ORDER BY report_date` themselves.
 - [ ] **Rename columns.** Rename `meta_reported_conv` and `meta_reported_rev`
   to platform-neutral names using expand, then contract. See SOP §4b,
   example 3.
