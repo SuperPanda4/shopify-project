@@ -19,7 +19,7 @@ that matter: net sales, ad spend, contribution margin, blended MER and blended C
 - **Unified ad spend**: Meta, Google Ads and TikTok are normalized into one table, `fact_ad_spend_daily`, told apart by `channel`.
 - **Profit metrics**: `view_daily_summary` gives net sales, ad spend, contribution margin, blended MER and blended CAC per merchant per day.
 - **Idempotent loads**: every write is an upsert (`ON CONFLICT ... DO UPDATE`), so re-running a sync never duplicates rows.
-- **Test data**: a seed script creates the tables and fills the test DB with fake multi-tenant data, nightly via GitHub Actions. Run `sql/tables.sql` for the full schema, including `view_daily_summary`.
+- **Test data**: a seed script creates the tables and fills the test DB with fake multi-tenant data, nightly via GitHub Actions. Run `sql/tables.sql` for the tables, then `sql/repeatable/R__view_daily_summary.sql` for `view_daily_summary`.
 - **Automated PR review**: every pull request runs unit tests, a rule guard (tenant FKs, upserts, secrets) and an AI code review by Claude.
 
 ---
@@ -70,8 +70,13 @@ commit it, or any other env file.
 
 **Create the schema**
 
-Run `sql/tables.sql` against your database. It is safe to re-run
-(`IF NOT EXISTS` / `CREATE OR REPLACE`).
+Run these against your database, in this order. Both are safe to re-run.
+
+1. `sql/tables.sql`: tables and indexes (`IF NOT EXISTS`).
+2. `sql/repeatable/R__view_daily_summary.sql`: the view (dropped and
+   recreated in one transaction).
+
+How to change tables or views safely: see [docs/database-sop.md](docs/database-sop.md).
 
 **(Optional) Seed fake data into the TEST database**
 
@@ -111,12 +116,16 @@ python -m etl.extract_tiktok --days 30
 │   ├── seed_mock_data.py         # Creates tables + seeds fake data into the test DB
 │   └── check_schema_rules.py     # CI rule guard: tenant FKs, upserts, secrets, env files
 ├── sql/
-│   └── tables.sql                # Schema: dims, facts, indexes, view_daily_summary
+│   ├── tables.sql                # Schema: dims, facts, indexes
+│   └── repeatable/
+│       └── R__view_daily_summary.sql  # View; re-runnable, run after tables.sql
 ├── tests/
 │   ├── test_ad_spend_normalize.py
 │   └── test_extract_shopify.py   # Guest-checkout regression tests (offline)
 ├── docs/
 │   ├── rules.md                  # Project rules (also read by the AI reviewer)
+│   ├── database-sop.md           # How to deploy / change tables and views
+│   ├── todo.md                   # Deferred work (e.g. launch-day migration switch)
 │   └── Database Object Glossary.xlsx
 ├── .claude/agents/pr-reviewer.md # AI code-review brief
 ├── .github/workflows/

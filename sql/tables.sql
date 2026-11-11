@@ -1,3 +1,14 @@
+-- =============================================================================
+-- tables.sql - core schema: tables and indexes only.
+-- =============================================================================
+-- Views live in sql/repeatable/ (e.g. R__view_daily_summary.sql) and must be
+-- run AFTER this file. See docs/database-sop.md for the deploy procedure.
+--
+-- NOTE: CREATE TABLE IF NOT EXISTS never alters a table that already exists.
+-- Editing a column here does nothing on an existing database until the table
+-- is recreated (pre-launch) or a versioned migration changes it (post-launch).
+-- =============================================================================
+
 -- 1. Dim Merchants (tenant table: every other table references it)
 CREATE TABLE IF NOT EXISTS dim_merchants (
     merchant_id         BIGINT PRIMARY KEY,
@@ -84,106 +95,7 @@ CREATE TABLE IF NOT EXISTS fact_ad_spend_daily (
 );
 
 -- Create performance indexes for aggregation queries
+-- (Planned: switch to (merchant_id, date) composite indexes - see docs/todo.md.)
 CREATE INDEX IF NOT EXISTS idx_orders_date ON fact_orders(order_date);
 CREATE INDEX IF NOT EXISTS idx_spend_date ON fact_ad_spend_daily(spend_date);
 CREATE INDEX IF NOT EXISTS idx_order_items_merchant ON fact_order_items (merchant_id);
-
--- VIEWS
--- view_daily_summary: one row per merchant per day.
--- Tenant safety: both CTEs group by merchant_id and the final join matches on
--- merchant_id + date, so one merchant's sales/spend never mix with another's.
--- Consumers MUST filter: WHERE merchant_id = %s.
--- merchant_id is the LAST column on purpose: CREATE OR REPLACE VIEW may only
--- append new columns, so this upgrades an existing view without a DROP.
-CREATE OR REPLACE VIEW view_daily_summary AS
-    WITH
-    daily_shopify AS (
-        SELECT
-        fact_orders.merchant_id,
-        fact_orders.order_date,
-        count(DISTINCT fact_orders.order_id) AS total_orders,
-        count(
-            DISTINCT CASE
-            WHEN fact_orders.is_first_order THEN fact_orders.order_id
-            ELSE NULL::bigint
-            END
-        ) AS new_customer_orders,
-        count(
-            DISTINCT CASE
-            WHEN NOT fact_orders.is_first_order THEN fact_orders.order_id
-            ELSE NULL::bigint
-            END
-        ) AS repeat_orders,
-        sum(
-            fact_orders.gross_sales - fact_orders.discount_amount - fact_orders.refund_amount
-        ) AS net_sales,
-        sum(fact_orders.cogs_total) AS total_cogs,
-        sum(
-            fact_orders.shipping_collected - fact_orders.shipping_cost
-        ) AS shipping_margin,
-        sum(fact_orders.gateway_fee_est) AS total_gateway_fees,
-        sum(fact_orders.refund_amount) AS total_refunds
-        FROM
-        fact_orders
-        WHERE
-        fact_orders.financial_status::text = ANY (
-            ARRAY[
-            'paid'::character varying,
-            'partially_refunded'::character varying,
-            'refunded'::character varying
-            ]::text[]
-        )
-        GROUP BY
-        fact_orders.merchant_id,
-        fact_orders.order_date
-    ),
-    daily_ads AS (
-        SELECT
-        fact_ad_spend_daily.merchant_id,
-        fact_ad_spend_daily.spend_date,
-        sum(fact_ad_spend_daily.ad_spend) AS total_ad_spend,
-        sum(fact_ad_spend_daily.impressions) AS total_impressions,
-        sum(fact_ad_spend_daily.clicks) AS total_clicks
-        FROM
-        fact_ad_spend_daily
-        GROUP BY
-        fact_ad_spend_daily.merchant_id,
-        fact_ad_spend_daily.spend_date
-    )
-    SELECT
-    COALESCE(s.order_date, a.spend_date) AS report_date,
-    COALESCE(s.total_orders, 0::bigint) AS total_orders,
-    COALESCE(s.new_customer_orders, 0::bigint) AS new_customers,
-    COALESCE(s.net_sales, 0.00) AS net_sales,
-    COALESCE(a.total_ad_spend, 0.00) AS ad_spend,
-    COALESCE(s.total_cogs, 0.00) AS total_cogs,
-    round(
-        COALESCE(s.net_sales, 0.00) - COALESCE(s.total_cogs, 0.00) - COALESCE(a.total_ad_spend, 0.00) + COALESCE(s.shipping_margin, 0.00) - COALESCE(s.total_gateway_fees, 0.00),
-        2
-    ) AS contribution_margin,
-    CASE
-        WHEN COALESCE(a.total_ad_spend, 0::numeric) > 0::numeric THEN round(
-        COALESCE(s.net_sales, 0::numeric) / a.total_ad_spend,
-        2
-        )
-        ELSE NULL::numeric
-    END AS blended_mer,
-    CASE
-        WHEN COALESCE(s.new_customer_orders, 0::bigint) > 0 THEN round(
-        COALESCE(a.total_ad_spend, 0::numeric) / s.new_customer_orders::numeric,
-        2
-        )
-        ELSE NULL::numeric
-    END AS blended_cac,
-    -- Tenant key (appended last, see note above the view).
-    COALESCE(s.merchant_id, a.merchant_id) AS merchant_id
-    FROM
-    daily_shopify s
-    -- Join on tenant AND date: a date-only join would pair merchant A's
-    -- sales with merchant B's ad spend.
-    FULL JOIN daily_ads a
-        ON s.merchant_id = a.merchant_id
-        AND s.order_date = a.spend_date
-    ORDER BY
-    (COALESCE(s.merchant_id, a.merchant_id)),
-    (COALESCE(s.order_date, a.spend_date)) DESC;
