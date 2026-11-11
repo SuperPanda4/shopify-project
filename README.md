@@ -85,8 +85,9 @@ How to change tables or views safely, and how to target production: see
 
 **(Optional) Seed fake data into the TEST database**
 
-> ⚠️ Set `TEST_DATABASE_URL` first. If it is unset, the seed script falls back
-> to `DATABASE_URL` and would write fake data into that database.
+> ⚠️ Set `TEST_DATABASE_URL` first. The seed script only ever uses
+> `TEST_DATABASE_URL`, and stops with an error if it is unset. It never falls
+> back to `DATABASE_URL`.
 
 ```bash
 python scripts/seed_mock_data.py   # runs the migration runner (tables + views), then seeds fake data
@@ -204,7 +205,7 @@ Set these in your `.env` file.
 |---|---|---|
 | `DATABASE_URL` | ✅ | Postgres connection string the ETL jobs write to |
 | `PROD_DATABASE_URL` | Manual prod deploys only | Production Postgres, used **only** when a person deploys schema changes to production by hand ([docs/database-sop.md](docs/database-sop.md) §2). No code reads it automatically and no workflow gets it. |
-| `TEST_DATABASE_URL` | ✅ for seeding | Test Postgres used by the seed script and `daily_seed.yml`. If unset, the seed script falls back to `DATABASE_URL`, so always set it. |
+| `TEST_DATABASE_URL` | ✅ for seeding | Test Postgres used by the seed script, the migration runner (default target) and `daily_seed.yml`. Required by the seed, which stops if it is unset and never falls back to `DATABASE_URL`. |
 | `MERCHANT_ID` | ✅ | `dim_merchants.merchant_id` that the API credentials below belong to |
 
 ### Shopify

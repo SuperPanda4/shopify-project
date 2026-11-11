@@ -100,8 +100,11 @@ python scripts/migrate.py --db-env PROD_DATABASE_URL --confirm-target
   host `ep-….…` automatically. The same env var or secret works for both
   ETL and migrations.
 - **`schema_migrations` is the one table without `merchant_id`.** It is the
-  runner's own bookkeeping, not tenant data, so it is an exception to
-  rules.md §2.
+  runner's own bookkeeping, not tenant data. This is the sole exception
+  recorded in [rules.md §2](rules.md).
+- **`--mark-applied-through`** never overwrites a recorded checksum. It skips
+  files that are already recorded, and refuses any whose file was edited
+  since.
 
 **Manual run without the runner** (emergencies only; it records nothing):
 

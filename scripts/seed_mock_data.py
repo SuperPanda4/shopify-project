@@ -20,19 +20,34 @@ from migrate import run_migrations, to_direct_dsn  # noqa: E402
 load_dotenv()
 fake = Faker()
 
-# Point to TEST_DATABASE_URL first to protect production
-DATABASE_URL = os.getenv("TEST_DATABASE_URL") or os.getenv("DATABASE_URL")
+# The seed writes fake data AND runs the migration runner, so it may only
+# ever touch the test database. There is deliberately NO fallback to
+# DATABASE_URL (the ETL/production database): if TEST_DATABASE_URL is
+# missing, the seed stops (docs/rules.md section 1).
+TEST_DATABASE_URL = os.getenv("TEST_DATABASE_URL")
 
 
 def setup_and_seed_database():
-    if not DATABASE_URL:
-        raise ValueError("DATABASE_URL / TEST_DATABASE_URL not found in environment.")
+    if not TEST_DATABASE_URL:
+        raise ValueError(
+            "TEST_DATABASE_URL is not set. The seed never falls back to DATABASE_URL "
+            "(see README 'Environment Variables')."
+        )
 
     print(f"Connecting to database...")
     # Direct (non-pooled) Neon host: the migration runner below needs one
     # stable server session for its advisory lock (see scripts/migrate.py).
-    conn = psycopg2.connect(to_direct_dsn(DATABASE_URL))
+    conn = psycopg2.connect(to_direct_dsn(TEST_DATABASE_URL))
+    try:
+        seed(conn)
+    finally:
+        # Always close, also when the runner or an insert fails. Closing
+        # without commit rolls back any half-written seed data.
+        conn.close()
 
+
+def seed(conn):
+    """Apply the schema, then insert the fake multi-tenant data on `conn`."""
     # Bring the schema (tables, indexes, views) up to date before seeding.
     print("Applying schema via scripts/migrate.py...")
     run_migrations(conn)
@@ -251,7 +266,6 @@ def setup_and_seed_database():
 
     conn.commit()
     cur.close()
-    conn.close()
     print("✅ Seed completed successfully with multi-tenant isolation and ON CONFLICT upsert rules.")
 
 if __name__ == "__main__":

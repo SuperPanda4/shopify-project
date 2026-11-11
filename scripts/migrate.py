@@ -23,8 +23,9 @@ File conventions
   therefore NOT contain BEGIN / COMMIT / ROLLBACK.
 * A file whose first line is "-- migrate:no-transaction" runs outside a
   transaction, one statement at a time. Use this for CREATE / DROP INDEX
-  CONCURRENTLY. Statements are split on ";", so such files must not
-  contain ";" inside strings or function bodies. If one fails part-way,
+  CONCURRENTLY. Statements are split on ";" after "--" comments are
+  stripped, so such files must not contain ";" or "--" inside strings, or
+  ";" inside function bodies. If one fails part-way,
   the earlier statements stay applied, so write them with IF [NOT] EXISTS
   so that a re-run is safe.
 
@@ -58,6 +59,7 @@ import hashlib
 import os
 import re
 import sys
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -79,10 +81,15 @@ REPEATABLE_DIR = SQL_DIR / "repeatable"       # views etc.: R__name.sql
 V_FILE_RE = re.compile(r"^V(\d+)__([A-Za-z0-9_]+)\.sql$")
 R_FILE_RE = re.compile(r"^R__([A-Za-z0-9_]+)\.sql$")
 NO_TX_MARKER = "-- migrate:no-transaction"
-# Top-level transaction control written as its own statement ("BEGIN;" etc.).
-# A PL/pgSQL "BEGIN" (no semicolon) inside a function body is not matched.
+# Top-level transaction control written as its own statement, including the
+# long forms: "BEGIN;", "BEGIN TRANSACTION;", "BEGIN WORK;",
+# "BEGIN ISOLATION LEVEL ...;", "START TRANSACTION;", "COMMIT WORK;",
+# "COMMIT TRANSACTION;", "ROLLBACK;". A file containing one of these would end
+# the runner's transaction early, before its schema_migrations record is
+# written. A PL/pgSQL "BEGIN" on its own line has no ";" and is not matched.
+# ("END;" is deliberately not checked: it also closes PL/pgSQL blocks.)
 TX_CONTROL_RE = re.compile(
-    r"^\s*(BEGIN|START\s+TRANSACTION|COMMIT|ROLLBACK)\s*;", re.IGNORECASE | re.MULTILINE
+    r"^\s*(BEGIN|START\s+TRANSACTION|COMMIT|ROLLBACK)\b[^;\n]*;", re.IGNORECASE | re.MULTILINE
 )
 
 # Arbitrary fixed id for pg_try_advisory_lock: every runner uses the same one,
@@ -130,6 +137,17 @@ ON CONFLICT (script_key) DO UPDATE SET
     checksum   = EXCLUDED.checksum,
     applied_at = CURRENT_TIMESTAMP,
     applied_by = CURRENT_USER;
+"""
+
+
+# Used only by --mark-applied-through. DO NOTHING (not DO UPDATE) so marking
+# can never overwrite the checksum of a file that is already recorded. That
+# would silently accept an edit and bypass the "applied V files are immutable"
+# check. mark_applied_through() also refuses mismatches up front.
+MARK_APPLIED_SQL = """
+INSERT INTO schema_migrations (script_key, kind, version, filename, checksum)
+VALUES (%s, %s, %s, %s, %s)
+ON CONFLICT (script_key) DO NOTHING;
 """
 
 
@@ -328,6 +346,27 @@ def apply_script(conn, script: Script) -> None:
         conn.autocommit = True
 
 
+@contextmanager
+def advisory_lock(conn):
+    """Hold the runner's database-wide advisory lock for the `with` block.
+
+    Every command that writes schema_migrations takes it, so two runs (two CI
+    jobs, or a seed and a manual run) can never interleave on one database.
+    Session-level lock, so the connection must be direct, not pooled.
+    """
+    conn.autocommit = True
+    with conn.cursor() as cur:
+        cur.execute("SELECT pg_try_advisory_lock(%s)", (ADVISORY_LOCK_ID,))
+        if not cur.fetchone()[0]:
+            raise MigrationError("another migration run holds the lock on this database; try again later")
+    try:
+        yield
+    finally:
+        conn.autocommit = True
+        with conn.cursor() as cur:
+            cur.execute("SELECT pg_advisory_unlock(%s)", (ADVISORY_LOCK_ID,))
+
+
 def run_migrations(
     conn,
     dry_run: bool = False,
@@ -341,12 +380,7 @@ def run_migrations(
     repeatable = discover_repeatable()
     baseline = load_script(BASELINE_FILE, "B", "") if BASELINE_FILE.exists() else None
 
-    conn.autocommit = True
-    with conn.cursor() as cur:
-        cur.execute("SELECT pg_try_advisory_lock(%s)", (ADVISORY_LOCK_ID,))
-        if not cur.fetchone()[0]:
-            raise MigrationError("another migration run holds the lock on this database; try again later")
-    try:
+    with advisory_lock(conn):
         if not dry_run:
             # A dry run must change nothing, not even create this table.
             with conn.cursor() as cur:
@@ -372,10 +406,6 @@ def run_migrations(
                 raise MigrationError(f"{script.label} failed: {exc}".strip()) from exc
         log(f"{'Would apply' if dry_run else 'Applied'} {len(plan.to_run)} file(s).")
         return len(plan.to_run)
-    finally:
-        conn.autocommit = True
-        with conn.cursor() as cur:
-            cur.execute("SELECT pg_advisory_unlock(%s)", (ADVISORY_LOCK_ID,))
 
 
 def mark_applied_through(conn, version: int, log=print) -> int:
@@ -385,20 +415,45 @@ def mark_applied_through(conn, version: int, log=print) -> int:
     scripts = [s for s in discover_versioned() if s.version <= version]
     if not scripts:
         raise MigrationError(f"no V files with version <= {version} in sql/migrations/")
-    conn.autocommit = False
-    try:
-        with conn.cursor() as cur:
-            cur.execute(SCHEMA_MIGRATIONS_DDL)
-            for s in scripts:
-                record(cur, s)
-                log(f"  marked applied  {s.label}")
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.autocommit = True
-    return len(scripts)
+    with advisory_lock(conn):
+        to_record = select_unrecorded(scripts, fetch_applied(conn))
+        if not to_record:
+            log("Nothing to mark - all of these are already recorded.")
+            return 0
+        conn.autocommit = False
+        try:
+            with conn.cursor() as cur:
+                cur.execute(SCHEMA_MIGRATIONS_DDL)
+                for s in to_record:
+                    cur.execute(MARK_APPLIED_SQL, (s.key, s.kind, s.version, s.path.name, s.checksum))
+                    log(f"  marked applied  {s.label}")
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.autocommit = True
+    return len(to_record)
+
+
+def select_unrecorded(scripts: List[Script], applied: Dict[str, str]) -> List[Script]:
+    """Which of `scripts` --mark-applied-through should record.
+
+    Already recorded with the same checksum: skipped (re-running is safe).
+    Already recorded with a DIFFERENT checksum: refused. The file was edited
+    after it was applied, and marking it would silently accept the edit.
+    """
+    to_record = []
+    for s in scripts:
+        recorded = applied.get(s.key)
+        if recorded is None:
+            to_record.append(s)
+        elif recorded != s.checksum:
+            raise MigrationError(
+                f"{s.label} is already recorded with a different checksum (the file was "
+                f"edited after it was applied). Revert the edit; do not re-mark it."
+            )
+    return to_record
 
 
 # ---------------------------------------------------------------------------

@@ -11,6 +11,7 @@ These rules must be consulted before every action in this repository.
 
 ## 2. Multi-Tenant Architecture Rules
 * **Strict Isolation:** Every table (dimensions and facts) must maintain a foreign key reference to `dim_merchants(merchant_id)` with `ON DELETE CASCADE`.
+  *Sole exception:* `schema_migrations` (migration-runner bookkeeping, no tenant data; see docs/database-sop.md §2).
 * **Tenant Scoping:** All analytical queries, API extractions, and dashboard views must be explicitly filtered or partitioned by `merchant_id` to prevent cross-tenant data leakage.
 
 ## 3. Data Model & Schema Standards
