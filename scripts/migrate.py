@@ -30,10 +30,11 @@ File conventions
 
 Safety
 ------
-* It targets TEST_DATABASE_URL by default and never falls back to
-  DATABASE_URL. To target any other database, pass --db-env <VAR> AND
-  --confirm-target (CI/CD will do this for production, behind a manual
-  approval).
+* It targets TEST_DATABASE_URL by default and never falls back to any
+  other variable. To target another database, pass --db-env <VAR> AND
+  --confirm-target. Production (PROD_DATABASE_URL) is only ever deployed
+  this way BY HAND (docs/database-sop.md section 2); automation only
+  targets the test DB.
 * A Postgres advisory lock stops two runs (e.g. two CI jobs) from
   migrating the same database at the same time.
 * A Neon pooled host ("...-pooler...") is automatically switched to its
@@ -47,7 +48,7 @@ Usage
 -----
     python scripts/migrate.py                    # apply pending to TEST_DATABASE_URL
     python scripts/migrate.py --dry-run          # only show what would run
-    python scripts/migrate.py --db-env DATABASE_URL --confirm-target
+    python scripts/migrate.py --db-env PROD_DATABASE_URL --confirm-target   # manual prod deploy
     python scripts/migrate.py --mark-applied-through 1   # launch day, see --help
 
 Exit code 0 = success (or nothing to do), 1 = error (nothing half-recorded).

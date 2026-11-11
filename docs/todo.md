@@ -23,24 +23,64 @@ These tasks run once, when the first real merchant data goes live.
 - [x] `scripts/check_schema_rules.py` `DDL_FILES` now also scans
   `sql/migrations/*.sql`.
 - [ ] **Mark the baseline on existing databases.** Production and test
-  already have the tables. Run
-  `python scripts/migrate.py --mark-applied-through 1` on each, so `V001`
-  is recorded as applied without running.
+  already have the tables, so record `V001` as applied on each without
+  running it:
+  - test: `python scripts/migrate.py --mark-applied-through 1`
+  - production (manual): `python scripts/migrate.py --db-env PROD_DATABASE_URL --confirm-target --mark-applied-through 1`
 - [x] **Direct (non-pooled) host for migrations.** The runner and seed switch
   Neon `-pooler` hosts to direct automatically, so no new secrets are needed.
 - [ ] **CI job (on PR).** Add a `postgres` service container (an empty DB) to
   `pr_review.yml`. Run `python scripts/migrate.py` against it, then run it a
   **second time**, which should apply nothing for `V` files. This proves the
   chain builds from zero and is idempotent.
-- [ ] **CD job (on merge to `main`).** Run the runner on the **test DB**
-  first. Then run it on **production**
-  (`--db-env DATABASE_URL --confirm-target`), gated by a GitHub
-  `production` environment with required reviewers (manual approval).
+- [ ] **CD job (test DB only).** On merge to `main`, run
+  `python scripts/migrate.py` against `TEST_DATABASE_URL` automatically.
+  **Production stays a manual deploy** (SOP §2), and no workflow gets the
+  production secret.
+- [ ] **Release process (idea).** Consider a `release` branch. Merging
+  `main` → `release` would be the signal to run the manual production deploy
+  for the schema changes in that release.
 - [ ] **Runner unit tests.** Add `tests/test_migrate.py` for the
   offline planning logic: ordering, edited/missing `V` file, duplicate
   versions, `BEGIN`/`COMMIT` rejection, CRLF checksum, statement split.
 - [ ] Update README and `database-sop.md` §1 to say the project is in the
   post-launch phase.
+
+---
+
+## 🔐 Deferred until the first real reader of the view
+
+- [ ] **Read-only access role and view grants.**
+  > **Why this is deferred:** today the only user is `neondb_owner`, which
+  > owns every table and view and so already has full rights on them. Grants
+  > only matter once a *second* role connects: a dashboard or BI tool, the
+  > read API, or a teammate. Setting this up now would do no harm, but it is
+  > work for a consumer that doesn't exist yet. Do it when the first real
+  > reader appears.
+
+  What to add then:
+  - **Group role** `analytics_readonly` (`NOLOGIN`). Create it in a re-runnable
+    `DO $$ ... IF NOT EXISTS (SELECT 1 FROM pg_roles ...) $$` block: pre-launch
+    at the end of `tables.sql`, post-launch as a `V` file.
+  - **Schema access:** `GRANT USAGE ON SCHEMA public TO analytics_readonly;`
+  - **Default privileges:**
+    `ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO analytics_readonly;`
+    Every table or view `neondb_owner` creates afterwards, including views
+    recreated by `DROP` + `CREATE`, then automatically gets `SELECT`.
+  - **In each `R__` view script**, right after `CREATE VIEW`:
+    `GRANT SELECT ON <view> TO analytics_readonly;`. The drop and recreate
+    loses the old grants, and this re-adds them in the same transaction.
+  - **One login role per consumer**, for example `dashboard_reader`, then
+    `GRANT analytics_readonly TO dashboard_reader;`.
+    - Create it with **SQL**, by hand in the Neon SQL editor. Never put the
+      password in the repo.
+    - Don't create it in the Neon console: console roles appear to join
+      `neon_superuser`, which has `pg_read_all_data` and `pg_write_all_data`
+      (confirmed in our role check). That would make a "read-only" role
+      able to write.
+  - **Never** point dashboards or tools at `neondb_owner`.
+  - **If row-level security is added** (`security_invoker` views, below),
+    readers also need `SELECT` on the underlying tables.
 
 ---
 

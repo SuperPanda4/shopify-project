@@ -65,11 +65,11 @@ Apply to the test DB, which is the default target:
 python scripts/migrate.py
 ```
 
-Apply to another database. This needs both flags, and production runs from
-CI/CD behind a manual approval:
+Apply to production. This is **manual only**, and it needs both flags (see
+"Production" below):
 
 ```bash
-python scripts/migrate.py --db-env DATABASE_URL --confirm-target
+python scripts/migrate.py --db-env PROD_DATABASE_URL --confirm-target
 ```
 
 **What the runner does, in order:**
@@ -109,6 +109,34 @@ python scripts/migrate.py --db-env DATABASE_URL --confirm-target
 psql "$TEST_DATABASE_URL" -v ON_ERROR_STOP=1 --single-transaction -f sql/repeatable/R__view_daily_summary.sql
 ```
 
+### Production: always a manual deploy
+
+Production (`PROD_DATABASE_URL`) is deployed **by hand**, and only after the
+same files have run cleanly on the test DB. No automation writes to
+production.
+
+1. Take a backup or snapshot of production first. On Neon, create a branch
+   from production as a restore point.
+2. Preview the run and check it lists the same files that ran on test:
+
+   ```bash
+   python scripts/migrate.py --db-env PROD_DATABASE_URL --confirm-target --dry-run
+   ```
+3. Apply it:
+
+   ```bash
+   python scripts/migrate.py --db-env PROD_DATABASE_URL --confirm-target
+   ```
+4. Check the result. For example, query `view_daily_summary` for one
+   merchant.
+
+> ⚠️ **Deploy the schema by running SQL, never by copying branches.** A Neon
+> branch holds *data* as well as schema. Promoting the test branch, or
+> resetting production from it, would replace real merchant data with mock
+> data. As far as we know, Neon has no "merge branch into production", so
+> the only safe way to move a schema change to production is to run the same
+> SQL files there.
+
 ---
 
 ## 3. Changing a view (any phase)
@@ -116,7 +144,7 @@ psql "$TEST_DATABASE_URL" -v ON_ERROR_STOP=1 --single-transaction -f sql/repeata
 1. Edit `sql/repeatable/R__view_daily_summary.sql`.
 2. Run `python scripts/migrate.py` on the test DB. The runner sees that the
    file changed and re-applies it. Then check the output.
-3. Deploy to production through CI/CD.
+3. Deploy it to production manually (§2, "Production").
 
 The runner drops and recreates the view inside one transaction. If the new
 definition has an error, the old view stays in place.
@@ -145,16 +173,60 @@ column in `tables.sql` does nothing on its own. The table must be recreated.
 
 1. Edit `sql/tables.sql`. The seed script has no copy of the DDL any more. It
    calls the runner, so there is nothing else to keep in sync.
-2. On the **test DB**, drop the affected tables. This is destructive SQL, so
-   get explicit confirmation first, per rules.md §1. Dropping `dim_merchants`
-   cascades to every table.
+2. On the **test DB**, drop the view and **all** tables in one statement.
+   This is destructive SQL, so get explicit confirmation first, per
+   rules.md §1.
+
+   ```sql
+   -- Views first: they depend on the tables.
+   DROP VIEW IF EXISTS view_daily_summary;
+   -- All six tables in ONE statement: Postgres works out the order itself
+   -- (children before parents). No CASCADE, so nothing outside this list
+   -- can be dropped by accident.
+   DROP TABLE fact_order_items, fact_orders, fact_ad_spend_daily,
+              dim_customers, dim_products, dim_merchants;
+   ```
 3. Run `python scripts/migrate.py`. It recreates the tables and every view.
-   Then run the seed or ETL.
+   The foreign keys come back automatically, because they are part of each
+   `CREATE TABLE`. Then run the seed or ETL.
 4. Run `pytest` and `python scripts/check_schema_rules.py`.
 
 This is acceptable **only** because the data can be reloaded.
 
+> ⚠️ **Never drop only some of the tables, and never use `DROP ... CASCADE`.**
+> `ON DELETE CASCADE` applies to **deleting rows**, not to dropping tables:
+>
+> - `DELETE FROM dim_merchants WHERE merchant_id = 1001;` deletes that
+>   merchant's rows in every child table. This is tenant offboarding, as
+>   designed.
+> - `DROP TABLE dim_merchants;` **fails**, because other tables depend on it.
+> - `DROP TABLE dim_merchants CASCADE;` drops **only** `dim_merchants` and the
+>   foreign-key *constraints* pointing at it. The child tables and all their
+>   rows stay.
+>
+> In the last case, re-running `tables.sql` recreates `dim_merchants` empty
+> but **skips** the child tables, because `IF NOT EXISTS` sees they still
+> exist. They keep their old data **without the tenant foreign key**, which
+> is a silent breach of rules.md §2.
+
+#### Data-only refresh (schema unchanged, any phase)
+
+If only the data needs resetting, **don't drop anything**:
+
+```sql
+-- TRUNCATE ... CASCADE (unlike DROP ... CASCADE) DOES empty every table that
+-- references dim_merchants. Tables, keys, indexes, the view and any grants
+-- all stay intact.
+TRUNCATE dim_merchants CASCADE;
+```
+
+Then re-run the seed or ETL. This is still destructive, so use the test DB
+only and get explicit confirmation first.
+
 ### 4b. Post-launch: versioned migrations only
+
+(For a data-only refresh with no schema change, see "Data-only refresh" in
+§4a. Use it on the test DB only.)
 
 Once real merchant data exists, tables are **never dropped to change them**.
 Every change is a new, numbered, one-time script.
@@ -265,7 +337,11 @@ The ETL `ON CONFLICT (order_id)` clauses must change to
 - [ ] Any new table has `merchant_id ... REFERENCES dim_merchants(merchant_id) ON DELETE CASCADE`.
 - [ ] Any `DROP`, `TRUNCATE` or `DELETE` was explicitly confirmed.
 - [ ] Post-launch: it is a **new** `V` file, and no applied `V` file was edited.
-- [ ] Post-launch: a backup or snapshot was taken before running it on production.
-- [ ] `python scripts/migrate.py --dry-run` shows exactly the files you expect.
+- [ ] `python scripts/migrate.py --dry-run` shows exactly the files you expect,
+  on the test DB and then on production.
 - [ ] No `BEGIN` / `COMMIT` in the new file. `CONCURRENTLY` files start with
   `-- migrate:no-transaction`.
+- [ ] A backup or snapshot was taken before running it on production. The
+  production deploy is manual (§2).
+- [ ] Pre-launch rebuild: the view and **all** tables were dropped together,
+  with no `CASCADE` (§4a).
