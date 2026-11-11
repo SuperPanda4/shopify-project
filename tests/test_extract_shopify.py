@@ -7,6 +7,23 @@ No network, no database: the Shopify API call (requests.get), the DB
 connection, the tenant lookup and execute_values are all mocked, and the
 rows that would be upserted into fact_orders are captured and checked.
 
+What it covers:
+* Only Shopify orders (not products, collections, or carts).
+* Fictional order payloads, each with just the fields the extractor reads
+  (id, created_at, financial_status, total_price, and customer).
+* Customer handling in extract_and_load_orders, with three cases:
+  - guest checkout, where "customer" is null (no crash, customer_id is None,
+    counted as a first order);
+  - "customer" key missing entirely (same result as the guest case);
+  - returning customer with prior orders (customer_id set, not a first order).
+* A guest order in the middle of a page does not stop the other orders on
+  that page from loading.
+* Each loaded row carries the merchant_id from the mocked tenant lookup.
+
+What it does not cover:
+* Pagination (the Link header loop), HTTP errors, and the SQL statement
+  itself. The upsert is captured, not run against a database.
+
 Run:  python -m pytest tests -v
 """
 from unittest import mock

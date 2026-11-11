@@ -1,5 +1,28 @@
 """Offline tests: each connector's sample JSON -> the same unified row shape.
 
+What it covers:
+* Pure normalization only: each test passes a small fictional payload
+  (shaped like that platform's API response) into a normalize_* function
+  and checks the AdSpendRow it returns. No network, no database, no mocks.
+* Meta: spend rounded to 2 decimals (123.456 -> 123.46), purchases counted
+  from "actions", purchase revenue taken from "action_values", and the
+  spend_id format "<merchant>_Meta_<date>_<campaign>".
+* Google Ads: cost in micros converted to currency (45670000 -> 45.67),
+  fractional conversions rounded (7.6 -> 8), revenue as Decimal, and the
+  spend_id format "<merchant>_Google_<date>_<campaign id>".
+* Google Ads with empty metrics: spend, impressions and clicks default to 0.
+* TikTok: the "2026-11-03 00:00:00" timestamp becomes a plain date, conversions
+  and revenue are mapped, and spend_id stays within the VARCHAR(64) limit.
+* TikTok date_windows: a long date range is split into windows shorter than
+  30 days, starting at the first date and ending at the last date.
+* Tenant tagging: the Meta test checks the full row, including merchant_id,
+  and the Meta and Google spend_id values start with the merchant id. The
+  Google and TikTok tests do not check merchant_id directly.
+
+What it does not cover:
+* The fetch functions (the API calls themselves) and the database load into
+  fact_ad_spend_daily.
+
 Run:  python -m pytest tests -v
 """
 import unittest
