@@ -23,8 +23,14 @@ from pathlib import Path
 # Repo root = parent of scripts/
 ROOT = Path(__file__).resolve().parent.parent
 
-# Files that hold DDL: the schema plus the seed script's inline copy.
-DDL_FILES = ["sql/tables.sql", "scripts/seed_mock_data.py"]
+# Files that hold table DDL: the pre-launch schema plus every versioned
+# migration (post-launch, new tables are created in sql/migrations/V*.sql).
+# Views (sql/repeatable/) create no tables, so they are not listed.
+# scripts/migrate.py is deliberately not listed: its schema_migrations table is
+# runner bookkeeping, not tenant data (see the note in that file).
+DDL_FILES = ["sql/tables.sql"] + sorted(
+    p.relative_to(ROOT).as_posix() for p in (ROOT / "sql" / "migrations").glob("*.sql")
+)
 
 # Folders whose Python code writes to the DB.
 WRITE_DIRS = ["etl", "scripts"]

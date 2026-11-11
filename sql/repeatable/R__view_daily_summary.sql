@@ -12,6 +12,9 @@
 --
 -- When to run: AFTER sql/tables.sql (the view reads fact_orders and
 --   fact_ad_spend_daily, which must already exist). Safe to re-run any time.
+--   Normally applied by scripts/migrate.py, which runs this whole file in ONE
+--   transaction (so there is no BEGIN/COMMIT here; the runner rejects them).
+--   Manual run: psql "$TEST_DATABASE_URL" -v ON_ERROR_STOP=1 --single-transaction -f <this file>
 --
 -- Schema dependencies:
 --   fact_orders          (merchant_id, order_id, order_date, financial_status,
@@ -25,9 +28,9 @@
 --   Consumers MUST filter: WHERE merchant_id = %s.
 -- =============================================================================
 
--- One transaction: if CREATE fails, the DROP is rolled back and the old view
--- stays in place, so consumers never see the view missing.
-BEGIN;
+-- Runs in one transaction (runner / --single-transaction): if CREATE fails,
+-- the DROP is rolled back and the old view stays in place, so consumers never
+-- see the view missing.
 
 -- DROP + CREATE instead of CREATE OR REPLACE: CREATE OR REPLACE VIEW can only
 -- append new columns at the end, so removing, renaming or reordering a column
@@ -136,5 +139,3 @@ CREATE VIEW view_daily_summary AS
     ORDER BY
     (COALESCE(s.merchant_id, a.merchant_id)),
     (COALESCE(s.order_date, a.spend_date)) DESC;
-
-COMMIT;

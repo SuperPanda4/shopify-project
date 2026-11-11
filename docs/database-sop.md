@@ -22,11 +22,8 @@ describes how this changes after launch.
 |---|---|---|---|
 | `sql/tables.sql` | Tables (`dim_*`, `fact_*`) and indexes | First | **Yes**. Tables hold data. |
 | `sql/repeatable/R__view_daily_summary.sql` | `view_daily_summary` | After `tables.sql` | **No**. A view is only a saved query. |
-| `scripts/seed_mock_data.py` | Inline copy of the table DDL and fake data | Nightly on the **test DB** (`daily_seed.yml`) | Mock only |
-
-> ⚠️ `seed_mock_data.py` has its **own copy** of the table DDL. If you change a
-> table in `tables.sql`, make the same change there too, or the test DB will
-> drift from the real schema.
+| `scripts/migrate.py` | The migration runner, which applies all of the above | Locally and from CI/CD | Writes only `schema_migrations` |
+| `scripts/seed_mock_data.py` | Fake data. It calls the runner first for the schema. | Nightly on the **test DB** (`daily_seed.yml`) | Mock only |
 
 ### Layers
 
@@ -50,31 +47,78 @@ Shopify / Meta / Google / TikTok APIs
 
 ---
 
-## 2. Deploying from scratch
+## 2. Deploying: the migration runner
 
+All schema deploys go through `scripts/migrate.py`, locally and from CI/CD.
 Always deploy to the **test DB** (`TEST_DATABASE_URL`) first. Deploy to
 production only after the test DB has been checked.
 
-```bash
-psql "$TEST_DATABASE_URL" -v ON_ERROR_STOP=1 -f sql/tables.sql
-```
+Preview what would run. This changes nothing:
 
 ```bash
-psql "$TEST_DATABASE_URL" -v ON_ERROR_STOP=1 -f sql/repeatable/R__view_daily_summary.sql
+python scripts/migrate.py --dry-run
 ```
 
-`-v ON_ERROR_STOP=1` makes `psql` stop at the first error instead of carrying
-on with a half-applied schema.
+Apply to the test DB, which is the default target:
+
+```bash
+python scripts/migrate.py
+```
+
+Apply to another database. This needs both flags, and production runs from
+CI/CD behind a manual approval:
+
+```bash
+python scripts/migrate.py --db-env DATABASE_URL --confirm-target
+```
+
+**What the runner does, in order:**
+
+1. **Pre-launch only** (while `sql/migrations/` has no `V` files): runs
+   `sql/tables.sql`. This is idempotent and isn't recorded.
+2. Runs each pending `sql/migrations/V*.sql` **once**, in number order.
+3. Runs `sql/repeatable/R__*.sql` files whose content changed. Pre-launch, it
+   runs all of them every time, because recreating tables also drops views.
+4. Records every `V` and `R` file in the `schema_migrations` table with a
+   checksum.
+
+**Runner conventions:**
+
+- **No `BEGIN` / `COMMIT` in files.** The runner wraps each file and its
+  `schema_migrations` record in one transaction, so both apply or neither
+  does. It refuses files that contain their own transaction control.
+- **`-- migrate:no-transaction`** as the first line runs the file outside a
+  transaction, one statement at a time. This is required for
+  `CREATE/DROP INDEX CONCURRENTLY`. Use `IF [NOT] EXISTS` so that a re-run
+  after a partial failure is safe.
+- **It refuses to run** if an applied `V` file was edited or deleted, or if
+  a new `V` file is numbered below one already applied.
+- **Advisory lock.** Two runs cannot migrate the same database at once.
+- **Direct (non-pooled) connection.** Advisory locks and `no-transaction`
+  files are not reliable through a transaction pooler. The runner (and the
+  seed script) therefore switch a Neon `ep-…-pooler.…` host to its direct
+  host `ep-….…` automatically. The same env var or secret works for both
+  ETL and migrations.
+- **`schema_migrations` is the one table without `merchant_id`.** It is the
+  runner's own bookkeeping, not tenant data, so it is an exception to
+  rules.md §2.
+
+**Manual run without the runner** (emergencies only; it records nothing):
+
+```bash
+psql "$TEST_DATABASE_URL" -v ON_ERROR_STOP=1 --single-transaction -f sql/repeatable/R__view_daily_summary.sql
+```
 
 ---
 
 ## 3. Changing a view (any phase)
 
 1. Edit `sql/repeatable/R__view_daily_summary.sql`.
-2. Re-run that file on the test DB and check the output.
-3. Re-run it on production.
+2. Run `python scripts/migrate.py` on the test DB. The runner sees that the
+   file changed and re-applies it. Then check the output.
+3. Deploy to production through CI/CD.
 
-The script drops and recreates the view inside one transaction. If the new
+The runner drops and recreates the view inside one transaction. If the new
 definition has an error, the old view stays in place.
 
 **Example: add `total_refunds` to the view**
@@ -99,11 +143,13 @@ same script, in the right order.
 `CREATE TABLE IF NOT EXISTS` **never changes an existing table**. Editing a
 column in `tables.sql` does nothing on its own. The table must be recreated.
 
-1. Edit `sql/tables.sql` and make the same change in `scripts/seed_mock_data.py`.
+1. Edit `sql/tables.sql`. The seed script has no copy of the DDL any more. It
+   calls the runner, so there is nothing else to keep in sync.
 2. On the **test DB**, drop the affected tables. This is destructive SQL, so
    get explicit confirmation first, per rules.md §1. Dropping `dim_merchants`
    cascades to every table.
-3. Re-run `tables.sql`, then `sql/repeatable/*.sql`, then the seed or ETL.
+3. Run `python scripts/migrate.py`. It recreates the tables and every view.
+   Then run the seed or ETL.
 4. Run `pytest` and `python scripts/check_schema_rules.py`.
 
 This is acceptable **only** because the data can be reloaded.
@@ -129,9 +175,12 @@ sql/
   order.
 - **Immutable.** Once a `V` file has run anywhere, **never edit it**. Fix
   mistakes with a new `V` file.
-- **Tracked.** A `schema_migrations` table records each applied version and a
-  checksum of its file. The migration runner skips versions already applied
-  and fails if an applied file was edited. See [todo.md](todo.md).
+- **Tracked.** The `schema_migrations` table records each applied version and
+  a checksum of its file. `scripts/migrate.py` skips versions already applied
+  and fails if an applied file was edited. See §2.
+- **Launch day.** Databases that already have the tables record `V001` as
+  applied without running it:
+  `python scripts/migrate.py --mark-applied-through 1`.
 - **Order.** All pending `V` files run first, in number order. Then any `R`
   files whose content changed run.
 - **Forward-only.** There are no "down" scripts. Undo a change with a new `V`
@@ -146,9 +195,8 @@ sql/
 ```sql
 -- Adds the order's currency (multi-currency stores). Existing rows keep their
 -- data; the new column starts as the merchant default via DEFAULT.
-BEGIN;
+-- No BEGIN/COMMIT: the runner wraps the file in a transaction.
 ALTER TABLE fact_orders ADD COLUMN currency VARCHAR(3) NOT NULL DEFAULT 'USD';
-COMMIT;
 ```
 
 `ALTER TABLE ... ADD COLUMN` keeps every existing row. Then update the ETL to
@@ -159,10 +207,11 @@ fill the new column.
 `V004__tenant_date_indexes.sql`
 
 ```sql
+-- migrate:no-transaction
 -- Replace date-only indexes with tenant-first composite ones so a single
 -- merchant's date range is read directly instead of scanning all tenants.
 -- CONCURRENTLY = no write lock on a live table, but it CANNOT run inside a
--- transaction block, so this file has no BEGIN/COMMIT.
+-- transaction block - hence the marker on line 1 above.
 CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_orders_merchant_date
     ON fact_orders (merchant_id, order_date);
 CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_spend_merchant_date
@@ -194,14 +243,13 @@ test on a copy of production-sized data first.
 
 ```sql
 -- V002__composite_keys.sql (sketch - full script to be written and reviewed)
-BEGIN;
+-- One transaction (added by the runner): all four steps apply or none do.
 ALTER TABLE fact_order_items DROP CONSTRAINT fact_order_items_order_id_fkey;
 ALTER TABLE fact_orders DROP CONSTRAINT fact_orders_pkey;
 ALTER TABLE fact_orders ADD PRIMARY KEY (merchant_id, order_id);
 ALTER TABLE fact_order_items
     ADD FOREIGN KEY (merchant_id, order_id)
     REFERENCES fact_orders (merchant_id, order_id) ON DELETE CASCADE;
-COMMIT;
 ```
 
 The ETL `ON CONFLICT (order_id)` clauses must change to
@@ -218,4 +266,6 @@ The ETL `ON CONFLICT (order_id)` clauses must change to
 - [ ] Any `DROP`, `TRUNCATE` or `DELETE` was explicitly confirmed.
 - [ ] Post-launch: it is a **new** `V` file, and no applied `V` file was edited.
 - [ ] Post-launch: a backup or snapshot was taken before running it on production.
-- [ ] `scripts/seed_mock_data.py` DDL is in sync with any table change.
+- [ ] `python scripts/migrate.py --dry-run` shows exactly the files you expect.
+- [ ] No `BEGIN` / `COMMIT` in the new file. `CONCURRENTLY` files start with
+  `-- migrate:no-transaction`.

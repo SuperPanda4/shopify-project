@@ -1,10 +1,21 @@
 import os
 import random
+import sys
+from pathlib import Path
+
 import psycopg2
 from psycopg2.extras import execute_values
 from faker import Faker
 from datetime import datetime, timedelta
 from dotenv import load_dotenv
+
+# The schema comes from the migration runner (scripts/migrate.py), which
+# applies sql/tables.sql and sql/repeatable/*.sql (post-launch:
+# sql/migrations/V*.sql). This script no longer keeps its own copy of the
+# table DDL, so the test DB can never drift from the real schema. Make
+# scripts/ importable however this file is started.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from migrate import run_migrations, to_direct_dsn  # noqa: E402
 
 load_dotenv()
 fake = Faker()
@@ -12,99 +23,24 @@ fake = Faker()
 # Point to TEST_DATABASE_URL first to protect production
 DATABASE_URL = os.getenv("TEST_DATABASE_URL") or os.getenv("DATABASE_URL")
 
-DDL_QUERIES = """
-CREATE TABLE IF NOT EXISTS dim_merchants (
-    merchant_id BIGINT PRIMARY KEY,
-    store_name VARCHAR(255) NOT NULL,
-    myshopify_domain VARCHAR(255) UNIQUE NOT NULL,
-    currency VARCHAR(3) DEFAULT 'USD',
-    timezone VARCHAR(64) DEFAULT 'UTC',
-    created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
-);
-
-CREATE TABLE IF NOT EXISTS dim_customers (
-    customer_id BIGINT PRIMARY KEY,
-    merchant_id BIGINT NOT NULL REFERENCES dim_merchants(merchant_id) ON DELETE CASCADE,
-    email_hash VARCHAR(64),
-    created_at TIMESTAMPTZ NOT NULL,
-    first_order_date DATE,
-    total_orders_count INT DEFAULT 0,
-    total_spend NUMERIC(10, 2) DEFAULT 0.00,
-    country_code VARCHAR(2)
-);
-
-CREATE TABLE IF NOT EXISTS dim_products (
-    variant_id BIGINT PRIMARY KEY,
-    merchant_id BIGINT NOT NULL REFERENCES dim_merchants(merchant_id) ON DELETE CASCADE,
-    product_id BIGINT NOT NULL,
-    title VARCHAR(255) NOT NULL,
-    sku VARCHAR(100),
-    retail_price NUMERIC(10, 2) NOT NULL,
-    cogs NUMERIC(10, 2) DEFAULT 0.00,
-    updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
-);
-
-CREATE TABLE IF NOT EXISTS fact_orders (
-    order_id BIGINT PRIMARY KEY,
-    merchant_id BIGINT NOT NULL REFERENCES dim_merchants(merchant_id) ON DELETE CASCADE,
-    customer_id BIGINT REFERENCES dim_customers(customer_id),
-    order_timestamp TIMESTAMPTZ NOT NULL,
-    order_date DATE NOT NULL,
-    financial_status VARCHAR(32),
-    gross_sales NUMERIC(10, 2) NOT NULL,
-    discount_amount NUMERIC(10, 2) DEFAULT 0.00,
-    refund_amount NUMERIC(10, 2) DEFAULT 0.00,
-    tax_amount NUMERIC(10, 2) DEFAULT 0.00,
-    shipping_collected NUMERIC(10, 2) DEFAULT 0.00,
-    shipping_cost NUMERIC(10, 2) DEFAULT 0.00,
-    cogs_total NUMERIC(10, 2) DEFAULT 0.00,
-    gateway_fee_est NUMERIC(10, 2) DEFAULT 0.00,
-    is_first_order BOOLEAN DEFAULT FALSE
-);
-
-CREATE TABLE IF NOT EXISTS fact_order_items (
-    line_item_id        BIGINT PRIMARY KEY,
-    merchant_id         BIGINT NOT NULL REFERENCES dim_merchants(merchant_id) ON DELETE CASCADE,
-    order_id            BIGINT REFERENCES fact_orders(order_id) ON DELETE CASCADE,
-    variant_id          BIGINT REFERENCES dim_products(variant_id),
-    quantity            INT NOT NULL,
-    unit_price          NUMERIC(10, 2) NOT NULL,
-    unit_cogs           NUMERIC(10, 2) DEFAULT 0.00,
-    line_discount       NUMERIC(10, 2) DEFAULT 0.00,
-    line_total_net      NUMERIC(10, 2) NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS fact_ad_spend_daily (
-    spend_id VARCHAR(64) PRIMARY KEY,
-    merchant_id BIGINT NOT NULL REFERENCES dim_merchants(merchant_id) ON DELETE CASCADE,
-    spend_date DATE NOT NULL,
-    channel VARCHAR(32) DEFAULT 'Meta',
-    campaign_id VARCHAR(64) NOT NULL,
-    campaign_name VARCHAR(255) NOT NULL,
-    ad_spend NUMERIC(10, 2) NOT NULL,
-    impressions INT DEFAULT 0,
-    clicks INT DEFAULT 0,
-    meta_reported_conv INT DEFAULT 0,
-    meta_reported_rev NUMERIC(10, 2) DEFAULT 0.00,
-    load_ts TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
-);
-
-CREATE INDEX IF NOT EXISTS idx_orders_date ON fact_orders(order_date);
-CREATE INDEX IF NOT EXISTS idx_spend_date ON fact_ad_spend_daily(spend_date);
-CREATE INDEX IF NOT EXISTS idx_order_items_merchant ON fact_order_items (merchant_id);
-"""
 
 def setup_and_seed_database():
     if not DATABASE_URL:
         raise ValueError("DATABASE_URL / TEST_DATABASE_URL not found in environment.")
 
     print(f"Connecting to database...")
-    conn = psycopg2.connect(DATABASE_URL)
-    cur = conn.cursor()
+    # Direct (non-pooled) Neon host: the migration runner below needs one
+    # stable server session for its advisory lock (see scripts/migrate.py).
+    conn = psycopg2.connect(to_direct_dsn(DATABASE_URL))
 
-    print("Running DDL migration with multi-tenant architecture...")
-    cur.execute(DDL_QUERIES)
-    conn.commit()
+    # Bring the schema (tables, indexes, views) up to date before seeding.
+    print("Applying schema via scripts/migrate.py...")
+    run_migrations(conn)
+
+    # The runner leaves the connection in autocommit mode. Switch it back so
+    # all seed inserts below commit together at the end (all or nothing).
+    conn.autocommit = False
+    cur = conn.cursor()
 
     # --- 1. Seed Merchants ---
     merchants = [
