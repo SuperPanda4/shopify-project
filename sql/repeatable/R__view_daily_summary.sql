@@ -33,6 +33,13 @@ BEGIN;
 -- append new columns at the end, so removing, renaming or reordering a column
 -- would fail. No CASCADE on purpose: if another view depends on this one, the
 -- DROP fails loudly instead of silently deleting the dependent view.
+--
+-- Side effects of DROP + CREATE (acceptable: the view holds no data):
+--   1. Every re-run REMOVES ALL GRANTs on this view. Once a second role reads
+--      it, re-grant HERE, right after CREATE VIEW, in this same transaction
+--      (see docs/todo.md "Read-only access role and view grants").
+--   2. DROP VIEW takes an ACCESS EXCLUSIVE lock: queries on the view wait
+--      until this script commits (very briefly - nothing is rebuilt).
 DROP VIEW IF EXISTS view_daily_summary;
 
 CREATE VIEW view_daily_summary AS

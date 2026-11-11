@@ -197,6 +197,7 @@ Set these in your `.env` file.
 | Variable | Required | Description |
 |---|---|---|
 | `DATABASE_URL` | ✅ | Postgres connection string the ETL jobs write to |
+| `PROD_DATABASE_URL` | Manual prod deploys only | Production Postgres, used **only** when a person deploys schema changes to production by hand ([docs/database-sop.md](docs/database-sop.md) §2). No code reads it automatically and no workflow gets it. |
 | `TEST_DATABASE_URL` | ✅ for seeding | Test Postgres used by the seed script and `daily_seed.yml`. If unset, the seed script falls back to `DATABASE_URL`, so always set it. |
 | `MERCHANT_ID` | ✅ | `dim_merchants.merchant_id` that the API credentials below belong to |
 

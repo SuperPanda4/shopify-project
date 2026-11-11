@@ -38,7 +38,8 @@ These tasks run once, when the first real merchant data goes live.
   migrations instead of keeping its own inline DDL copy. That removes a
   source of schema drift.
 - [ ] Update `scripts/check_schema_rules.py` `DDL_FILES` to scan
-  `sql/migrations/*.sql`.
+  `sql/migrations/*.sql` **and** `sql/repeatable/*.sql`, in case a table is
+  ever created there.
 - [ ] Update README and `database-sop.md` §1 to say the project is in the
   post-launch phase.
 
@@ -114,6 +115,10 @@ After launch, each becomes its own `V` file.
   the views.
 - [ ] **Partitioning.** Partition the fact tables by month once row counts
   justify it.
+- [ ] **Drop the `ORDER BY` from `view_daily_summary`.** It sorts every
+  tenant's rows on each query, even when a consumer filters by
+  `merchant_id`. First check that no consumer relies on the order. Then
+  remove it and let consumers add `ORDER BY report_date` themselves.
 - [ ] **Rename columns.** Rename `meta_reported_conv` and `meta_reported_rev`
   to platform-neutral names using expand, then contract. See SOP §4b,
   example 3.
