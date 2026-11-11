@@ -5,6 +5,7 @@ These rules must be consulted before every action in this repository.
 
 ## 1. Database & Environment Safety (CRITICAL)
 * **Never query, modify, or drop tables on the Production Database.** Always use `TEST_DATABASE_URL` or local test branches.
+  *Sole exception:* a manual schema deploy run by the project owner per docs/database-sop.md §2. AI agents and CI/CD never run it.
 * **Never execute destructive SQL statements** (`DROP TABLE`, `TRUNCATE`, `DELETE FROM`) without explicit user confirmation.
 * **Idempotency First:** All data ingestion and seeding scripts must use idempotent upsert logic (`ON CONFLICT (...) DO UPDATE`) to prevent duplicate key errors or data corruption.
 

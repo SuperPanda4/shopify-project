@@ -71,16 +71,28 @@ on with a half-applied schema.
 Production (`PROD_DATABASE_URL`) is deployed **by hand, by a person**, and
 only after the same files have run cleanly on the test DB.
 
-> **Approved exception to rules.md §1.** Rules.md §1 forbids modifying the
-> production database. A manual production schema deploy, run by the project
-> owner following this section, is the **only** approved exception. AI
-> agents and CI/CD workflows **never** run it, no script targets production
-> by default, and no workflow gets the production secret.
+This is the sole exception to "never modify production", defined in
+[rules.md §1](rules.md). AI agents and CI/CD never run it.
+
+**Keep the production URL out of `.env`.** Every script that calls
+`load_dotenv()` loads every `.env` variable into its process, and AI agents
+on your machine can read the file. So give the production URL to your
+terminal only for the length of the deploy:
 
 1. Take a backup or snapshot of production first. On Neon, create a branch
    from production as a restore point.
-2. Run the **same** files, in the **same** order, against
-   `PROD_DATABASE_URL`.
+2. Run the **same** files, in the **same** order, against production. In
+   PowerShell:
+
+   ```powershell
+   # Paste the production URL from the Neon console. Read-Host input is not
+   # saved in PowerShell's command history.
+   $env:PROD_DATABASE_URL = Read-Host "Production URL"
+   psql $env:PROD_DATABASE_URL -v ON_ERROR_STOP=1 -f sql/tables.sql
+   psql $env:PROD_DATABASE_URL -v ON_ERROR_STOP=1 -f sql/repeatable/R__view_daily_summary.sql
+   # Remove it from this terminal session as soon as you're done.
+   Remove-Item Env:PROD_DATABASE_URL
+   ```
 3. Check the result. For example, query `view_daily_summary` for one
    merchant.
 
