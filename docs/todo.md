@@ -16,30 +16,37 @@ These tasks run once, when the first real merchant data goes live.
 - [ ] **Freeze the baseline.** Copy `sql/tables.sql` to
   `sql/migrations/V001__baseline.sql`. From then on, never edit
   `tables.sql` or `V001`.
-- [ ] **Build the migration runner.** Write a small Python script using
-  `psycopg2`. It must:
-  - create a `schema_migrations` table recording version, filename, checksum
-    and applied time;
-  - apply pending `V*.sql` files in number order, each in its own transaction
-    (except files using `CONCURRENTLY`);
-  - fail if an applied `V` file's checksum changed;
-  - re-run `R__*.sql` files whose checksum changed, after all `V` files.
+- [x] **Build the migration runner.** Done: `scripts/migrate.py`
+  (see SOP §2).
+- [x] **Single DDL source.** `scripts/seed_mock_data.py` now calls the runner
+  instead of keeping its own inline DDL copy.
+- [x] `scripts/check_schema_rules.py` `DDL_FILES` now also scans
+  `sql/migrations/*.sql`.
 - [ ] **Mark the baseline on existing databases.** Production and test
-  already have the tables. Record `V001` as applied there without running it.
-- [ ] **CI job (on PR).** Spin up an empty Postgres, run every migration from
-  zero, then run `pytest`. This proves the full chain still builds.
-- [ ] **CD job (test DB only).** On merge to `main`, run the runner against
-  `TEST_DATABASE_URL` automatically. **Production stays a manual deploy**
-  (SOP §2). No workflow gets the production secret.
+  already have the tables, so record `V001` as applied on each without
+  running it:
+  - test: `python scripts/migrate.py --mark-applied-through 1`
+  - production (manual): `python scripts/migrate.py --db-env PROD_DATABASE_URL --confirm-target --mark-applied-through 1`
+- [x] **Direct (non-pooled) host for migrations.** The runner and seed switch
+  Neon `-pooler` hosts to direct automatically, so no new secrets are needed.
+- [ ] **CI job (on PR).** Add a `postgres` service container (an empty DB) to
+  `pr_review.yml`. Run `python scripts/migrate.py` against it, then run it a
+  **second time**, which should apply nothing for `V` files. This proves the
+  chain builds from zero and is idempotent.
+- [ ] **CD job (test DB only).** On merge to `main`, run
+  `python scripts/migrate.py` against `TEST_DATABASE_URL` automatically.
+  **Production stays a manual deploy** (SOP §2), and no workflow gets the
+  production secret.
 - [ ] **Release process (idea).** Consider a `release` branch. Merging
   `main` → `release` would be the signal to run the manual production deploy
   for the schema changes in that release.
-- [ ] **Single DDL source.** Make `scripts/seed_mock_data.py` run the
-  migrations instead of keeping its own inline DDL copy. That removes a
-  source of schema drift.
-- [ ] Update `scripts/check_schema_rules.py` `DDL_FILES` to scan
-  `sql/migrations/*.sql` **and** `sql/repeatable/*.sql`, in case a table is
-  ever created there.
+- [x] **Runner unit tests.** Done: `tests/test_migrate.py` covers the
+  offline logic (ordering, edited/missing/duplicate `V` files, transaction
+  control rejection, CRLF checksums, statement splitting, the lock and
+  hidden connection-string errors) and runs in CI on every PR.
+- [ ] Extend `scripts/check_schema_rules.py` `DDL_FILES` to also scan
+  `sql/repeatable/*.sql` (it already scans `sql/migrations/*.sql`), in case a
+  table is ever created there.
 - [ ] Update README and `database-sop.md` §1 to say the project is in the
   post-launch phase.
 

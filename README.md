@@ -19,7 +19,8 @@ that matter: net sales, ad spend, contribution margin, blended MER and blended C
 - **Unified ad spend**: Meta, Google Ads and TikTok are normalized into one table, `fact_ad_spend_daily`, told apart by `channel`.
 - **Profit metrics**: `view_daily_summary` gives net sales, ad spend, contribution margin, blended MER and blended CAC per merchant per day.
 - **Idempotent loads**: every write is an upsert (`ON CONFLICT ... DO UPDATE`), so re-running a sync never duplicates rows.
-- **Test data**: a seed script creates the tables and fills the test DB with fake multi-tenant data, nightly via GitHub Actions. Run `sql/tables.sql` for the tables, then `sql/repeatable/R__view_daily_summary.sql` for `view_daily_summary`.
+- **Schema migrations**: `scripts/migrate.py` applies the tables and views in `sql/` and records what ran (see [docs/database-sop.md](docs/database-sop.md)).
+- **Test data**: a seed script applies the schema through the migration runner and fills the test DB with fake multi-tenant data, nightly via GitHub Actions.
 - **Automated PR review**: every pull request runs unit tests, a rule guard (tenant FKs, upserts, secrets) and an AI code review by Claude.
 
 ---
@@ -70,21 +71,26 @@ commit it, or any other env file.
 
 **Create the schema**
 
-Run these against your database, in this order. Both are safe to re-run.
+The migration runner applies `sql/tables.sql` (tables and indexes), then
+`sql/repeatable/R__view_daily_summary.sql` (the view). It is safe to re-run.
+It targets `TEST_DATABASE_URL` by default.
 
-1. `sql/tables.sql`: tables and indexes (`IF NOT EXISTS`).
-2. `sql/repeatable/R__view_daily_summary.sql`: the view (dropped and
-   recreated in one transaction).
+```bash
+python scripts/migrate.py --dry-run   # show what would run
+python scripts/migrate.py             # apply
+```
 
-How to change tables or views safely: see [docs/database-sop.md](docs/database-sop.md).
+How to change tables or views safely, and how to target production: see
+[docs/database-sop.md](docs/database-sop.md).
 
 **(Optional) Seed fake data into the TEST database**
 
-> ⚠️ Set `TEST_DATABASE_URL` first. If it is unset, the seed script falls back
-> to `DATABASE_URL` and would write fake data into that database.
+> ⚠️ Set `TEST_DATABASE_URL` first. The seed script only ever uses
+> `TEST_DATABASE_URL`, and stops with an error if it is unset. It never falls
+> back to `DATABASE_URL`.
 
 ```bash
-python scripts/seed_mock_data.py   # creates tables (not view_daily_summary) + seeds fake data into TEST_DATABASE_URL
+python scripts/seed_mock_data.py   # runs the migration runner (tables + views), then seeds fake data
 ```
 
 ### Running the pipelines
@@ -113,7 +119,8 @@ python -m etl.extract_tiktok --days 30
 │   ├── extract_google_ads.py     # Google Ads API      -> fact_ad_spend_daily
 │   └── extract_tiktok.py         # TikTok Business API -> fact_ad_spend_daily
 ├── scripts/
-│   ├── seed_mock_data.py         # Creates tables + seeds fake data into the test DB
+│   ├── migrate.py                # Migration runner: applies sql/ to a DB, records what ran
+│   ├── seed_mock_data.py         # Runs migrate.py, then seeds fake data into the test DB
 │   └── check_schema_rules.py     # CI rule guard: tenant FKs, upserts, secrets, env files
 ├── sql/
 │   ├── tables.sql                # Schema: dims, facts, indexes
@@ -198,7 +205,7 @@ Set these in your `.env` file.
 |---|---|---|
 | `DATABASE_URL` | ✅ | Postgres connection string the ETL jobs write to |
 | `PROD_DATABASE_URL` | Manual prod deploys only | Production Postgres, used **only** when a person deploys schema changes to production by hand ([docs/database-sop.md](docs/database-sop.md) §2). No code reads it automatically and no workflow gets it. |
-| `TEST_DATABASE_URL` | ✅ for seeding | Test Postgres used by the seed script and `daily_seed.yml`. If unset, the seed script falls back to `DATABASE_URL`, so always set it. |
+| `TEST_DATABASE_URL` | ✅ for seeding | Test Postgres used by the seed script, the migration runner (default target) and `daily_seed.yml`. Required by the seed, which stops if it is unset and never falls back to `DATABASE_URL`. |
 | `MERCHANT_ID` | ✅ | `dim_merchants.merchant_id` that the API credentials below belong to |
 
 ### Shopify
