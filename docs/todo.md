@@ -40,9 +40,10 @@ These tasks run once, when the first real merchant data goes live.
 - [ ] **Release process (idea).** Consider a `release` branch. Merging
   `main` → `release` would be the signal to run the manual production deploy
   for the schema changes in that release.
-- [ ] **Runner unit tests.** Add `tests/test_migrate.py` for the
-  offline planning logic: ordering, edited/missing `V` file, duplicate
-  versions, `BEGIN`/`COMMIT` rejection, CRLF checksum, statement split.
+- [x] **Runner unit tests.** Done: `tests/test_migrate.py` covers the
+  offline logic (ordering, edited/missing/duplicate `V` files, transaction
+  control rejection, CRLF checksums, statement splitting, the lock and
+  hidden connection-string errors) and runs in CI on every PR.
 - [ ] Extend `scripts/check_schema_rules.py` `DDL_FILES` to also scan
   `sql/repeatable/*.sql` (it already scans `sql/migrations/*.sql`), in case a
   table is ever created there.

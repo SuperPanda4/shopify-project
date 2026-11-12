@@ -121,6 +121,9 @@ def test_missing_directories_mean_no_files(tmp_path):
     "COMMIT WORK;",
     "COMMIT TRANSACTION;",
     "ROLLBACK;",
+    "ABORT;",              # Postgres alias for ROLLBACK
+    "END TRANSACTION;",    # Postgres alias for COMMIT
+    "END WORK;",           # Postgres alias for COMMIT
     "  COMMIT ;",
 ])
 def test_transaction_control_in_file_rejected(tmp_path, statement):
@@ -142,6 +145,25 @@ def test_plpgsql_begin_in_function_body_allowed(tmp_path):
     )
     path = write(tmp_path, "R__f.sql", body)
     assert migrate.load_script(path, "R", "R__f").sql == body
+
+
+def test_plpgsql_end_if_and_end_loop_allowed(tmp_path):
+    # The END TRANSACTION / END WORK check must not catch PL/pgSQL block ends.
+    body = (
+        "CREATE OR REPLACE FUNCTION g(n int) RETURNS int AS $$\n"
+        "DECLARE total int := 0;\n"
+        "BEGIN\n"
+        "    FOR i IN 1..n LOOP\n"
+        "        IF i % 2 = 0 THEN\n"
+        "            total := total + i;\n"
+        "        END IF;\n"
+        "    END LOOP;\n"
+        "    RETURN total;\n"
+        "END;\n"
+        "$$ LANGUAGE plpgsql;\n"
+    )
+    path = write(tmp_path, "R__g.sql", body)
+    assert migrate.load_script(path, "R", "R__g").sql == body
 
 
 def test_commented_out_begin_allowed(tmp_path):

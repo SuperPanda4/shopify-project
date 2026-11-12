@@ -89,12 +89,17 @@ NO_TX_MARKER = "-- migrate:no-transaction"
 # Top-level transaction control written as its own statement, including the
 # long forms: "BEGIN;", "BEGIN TRANSACTION;", "BEGIN WORK;",
 # "BEGIN ISOLATION LEVEL ...;", "START TRANSACTION;", "COMMIT WORK;",
-# "COMMIT TRANSACTION;", "ROLLBACK;". A file containing one of these would end
-# the runner's transaction early, before its schema_migrations record is
-# written. A PL/pgSQL "BEGIN" on its own line has no ";" and is not matched.
-# ("END;" is deliberately not checked: it also closes PL/pgSQL blocks.)
+# "COMMIT TRANSACTION;", "ROLLBACK;", "ABORT;" (alias of ROLLBACK), and
+# "END TRANSACTION;" / "END WORK;" (aliases of COMMIT). A file containing one
+# of these would end the runner's transaction early, before its
+# schema_migrations record is written. A PL/pgSQL "BEGIN" on its own line has
+# no ";" and is not matched, and PL/pgSQL's "END;", "END IF;", "END LOOP;"
+# are not matched either: only END followed by TRANSACTION or WORK is.
+# (A bare top-level "END;" also means COMMIT but can't be told apart from a
+# PL/pgSQL block end, so it is left to the SOP checklist.)
 TX_CONTROL_RE = re.compile(
-    r"^\s*(BEGIN|START\s+TRANSACTION|COMMIT|ROLLBACK)\b[^;\n]*;", re.IGNORECASE | re.MULTILINE
+    r"^\s*(BEGIN|START\s+TRANSACTION|COMMIT|ROLLBACK|ABORT|END\s+(?:TRANSACTION|WORK))\b[^;\n]*;",
+    re.IGNORECASE | re.MULTILINE,
 )
 
 # Arbitrary fixed id for pg_try_advisory_lock: every runner uses the same one,
