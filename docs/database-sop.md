@@ -87,10 +87,21 @@ python scripts/migrate.py --db-env PROD_DATABASE_URL --confirm-target
 - **No `BEGIN` / `COMMIT` in files.** The runner wraps each file and its
   `schema_migrations` record in one transaction, so both apply or neither
   does. It refuses files that contain their own transaction control.
+  **Also never write a top-level `END;`**: in Postgres it means `COMMIT`. The
+  runner can't block it, because `END;` also legitimately closes PL/pgSQL
+  function bodies, so this one is on you (checklist, §5).
 - **`-- migrate:no-transaction`** as the first line runs the file outside a
   transaction, one statement at a time. This is required for
-  `CREATE/DROP INDEX CONCURRENTLY`. Use `IF [NOT] EXISTS` so that a re-run
-  after a partial failure is safe.
+  `CREATE/DROP INDEX CONCURRENTLY`. If such a file fails part-way, the
+  statements before the failure stay applied and the file is **not**
+  recorded, so the next run starts it again from the top. Write it so a
+  re-run is safe:
+  - **Creating an index:** first `DROP INDEX CONCURRENTLY IF EXISTS <name>;`,
+    then `CREATE INDEX CONCURRENTLY <name> ...` **without** `IF NOT EXISTS`.
+    A failed `CREATE INDEX CONCURRENTLY` leaves an **INVALID** index behind
+    under that name. `IF NOT EXISTS` would skip it, leaving a broken index
+    that queries can't use. See example 2 in §4b.
+  - **Dropping:** `DROP ... IF EXISTS` is fine.
 - **It refuses to run** if an applied `V` file was edited or deleted, or if
   a new `V` file is numbered below one already applied.
 - **Advisory lock.** Two runs cannot migrate the same database at once.
@@ -311,14 +322,31 @@ window, or in batches.
 -- merchant's date range is read directly instead of scanning all tenants.
 -- CONCURRENTLY = no write lock on a live table, but it CANNOT run inside a
 -- transaction block - hence the marker on line 1 above.
-CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_orders_merchant_date
+--
+-- Re-run safety: if a CREATE INDEX CONCURRENTLY fails part-way, Postgres
+-- leaves an INVALID index with that name. So each create is preceded by a
+-- DROP of the same name (clears any leftover) and has NO "IF NOT EXISTS"
+-- (which would skip the broken leftover and record success).
+DROP INDEX CONCURRENTLY IF EXISTS idx_orders_merchant_date;
+CREATE INDEX CONCURRENTLY idx_orders_merchant_date
     ON fact_orders (merchant_id, order_date);
-CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_spend_merchant_date
+DROP INDEX CONCURRENTLY IF EXISTS idx_spend_merchant_date;
+CREATE INDEX CONCURRENTLY idx_spend_merchant_date
     ON fact_ad_spend_daily (merchant_id, spend_date);
--- Drop the old indexes only after the new ones exist. Indexes hold no data,
--- but still confirm before running, per rules.md.
+-- Drop the old indexes only after both new ones were built successfully
+-- (a failed create stops the file before this point). Indexes hold no
+-- data, but still confirm before running, per rules.md.
 DROP INDEX CONCURRENTLY IF EXISTS idx_orders_date;
 DROP INDEX CONCURRENTLY IF EXISTS idx_spend_date;
+```
+
+After the run, confirm that no index was left INVALID. This query should
+return no rows:
+
+```sql
+SELECT c.relname AS invalid_index
+FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+WHERE NOT i.indisvalid;
 ```
 
 #### Example 3: rename or replace a column (expand, then contract)
@@ -366,8 +394,11 @@ The ETL `ON CONFLICT (order_id)` clauses must change to
 - [ ] Post-launch: it is a **new** `V` file, and no applied `V` file was edited.
 - [ ] `python scripts/migrate.py --dry-run` shows exactly the files you expect,
   on the test DB and then on production.
-- [ ] No `BEGIN` / `COMMIT` in the new file. `CONCURRENTLY` files start with
-  `-- migrate:no-transaction`.
+- [ ] No `BEGIN` / `COMMIT` in the new file, and **no top-level `END;`**
+  (Postgres treats it as `COMMIT`; the runner can't catch it).
+- [ ] `CONCURRENTLY` files start with `-- migrate:no-transaction`. Each
+  `CREATE INDEX CONCURRENTLY` is preceded by a `DROP INDEX CONCURRENTLY IF
+  EXISTS` of the same name and has no `IF NOT EXISTS` (§2).
 - [ ] A backup or snapshot was taken before running it on production. The
   production deploy is manual (§2).
 - [ ] Pre-launch rebuild: the view and **all** tables were dropped together,

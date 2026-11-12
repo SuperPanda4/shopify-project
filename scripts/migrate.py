@@ -25,9 +25,14 @@ File conventions
   transaction, one statement at a time. Use this for CREATE / DROP INDEX
   CONCURRENTLY. Statements are split on ";" after "--" comments are
   stripped, so such files must not contain ";" or "--" inside strings, or
-  ";" inside function bodies. If one fails part-way,
-  the earlier statements stay applied, so write them with IF [NOT] EXISTS
-  so that a re-run is safe.
+  ";" inside function bodies. If one fails part-way, the earlier
+  statements stay applied and the file is not recorded, so the next run
+  repeats it from the top. Make that safe: precede each CREATE INDEX
+  CONCURRENTLY with DROP INDEX CONCURRENTLY IF EXISTS of the same name and
+  do NOT use IF NOT EXISTS on the create. A failed concurrent build leaves
+  an INVALID index, which IF NOT EXISTS would silently keep.
+* Never write a top-level "END;" (Postgres treats it as COMMIT). It cannot
+  be detected, because "END;" also closes PL/pgSQL blocks.
 
 Safety
 ------
@@ -362,9 +367,25 @@ def advisory_lock(conn):
     try:
         yield
     finally:
+        _release_lock(conn)
+
+
+def _release_lock(conn) -> None:
+    """Release the advisory lock without ever hiding the original error.
+
+    If the connection dropped mid-run, there is nothing to unlock: Postgres
+    releases session-level advisory locks automatically when the session
+    ends. Any error while unlocking is therefore swallowed, so the caller
+    sees the real failure (e.g. the MigrationError) instead of this one.
+    """
+    if conn.closed:
+        return
+    try:
         conn.autocommit = True
         with conn.cursor() as cur:
             cur.execute("SELECT pg_advisory_unlock(%s)", (ADVISORY_LOCK_ID,))
+    except psycopg2.Error:
+        pass
 
 
 def run_migrations(
@@ -466,8 +487,19 @@ def to_direct_dsn(dsn: str) -> str:
     password, dbname, sslmode, ...) is kept. That way the same env var or
     GitHub secret works for both the ETL (pooled is fine) and migrations
     (which need direct).
+
+    A malformed connection string raises MigrationError with a generic
+    message. libpq's own parse error can quote the broken fragment, which
+    may contain the password, and must never reach a terminal or CI log.
     """
-    parts = parse_dsn(dsn)
+    try:
+        parts = parse_dsn(dsn)
+    except psycopg2.Error:
+        # "from None" drops the original exception (and its message) from
+        # the traceback as well.
+        raise MigrationError(
+            "the connection string could not be parsed (value hidden); check the env var"
+        ) from None
     host = parts.get("host", "")
     direct = NEON_POOLER_HOST_RE.sub(r"\1.", host)
     if direct == host:
@@ -508,12 +540,22 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"ERROR: {args.db_env} is not set (see README 'Environment Variables').", file=sys.stderr)
         return 1
 
-    direct = to_direct_dsn(dsn)
+    try:
+        direct = to_direct_dsn(dsn)  # also validates the string, hiding its value
+    except MigrationError as exc:
+        print(f"ERROR: {args.db_env}: {exc}", file=sys.stderr)
+        return 1
     if direct != dsn:
         print("Using the direct (non-pooled) Neon host for migrations.")
     dsn = direct
-    print(f"Target: {describe_target(dsn)} (from {args.db_env})")
-    conn = psycopg2.connect(dsn)
+    target = describe_target(dsn)
+    print(f"Target: {target} (from {args.db_env})")
+    try:
+        conn = psycopg2.connect(dsn)
+    except psycopg2.Error as exc:
+        # libpq connect errors name host/user/reason, never the password.
+        print(f"ERROR: could not connect to {target}: {str(exc).strip()}", file=sys.stderr)
+        return 1
     try:
         if args.mark_applied_through is not None:
             if args.dry_run:
@@ -524,6 +566,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             run_migrations(conn, dry_run=args.dry_run, all_repeatables=args.all_repeatables)
     except MigrationError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    except psycopg2.Error as exc:
+        # E.g. the connection dropped mid-run: a clean message, no traceback.
+        print(f"ERROR: database error on {target}: {str(exc).strip()}", file=sys.stderr)
         return 1
     finally:
         conn.close()

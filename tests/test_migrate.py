@@ -25,6 +25,7 @@ No network, no database. Run:  python -m pytest tests -v
 import sys
 from pathlib import Path
 
+import psycopg2
 import pytest
 from psycopg2.extensions import parse_dsn
 
@@ -292,6 +293,8 @@ class FakeCursor:
         return False
 
     def execute(self, sql, params=None):
+        if "advisory_unlock" in sql and self.conn.unlock_fails:
+            raise psycopg2.OperationalError("server closed the connection unexpectedly")
         self.conn.executed.append(sql)
 
     def fetchone(self):
@@ -301,8 +304,10 @@ class FakeCursor:
 class FakeConn:
     """Connection stand-in: `lock_free` decides what pg_try_advisory_lock returns."""
 
-    def __init__(self, lock_free):
+    def __init__(self, lock_free, closed=0, unlock_fails=False):
         self.lock_free = lock_free
+        self.closed = closed            # psycopg2: 0 = open, non-zero = closed
+        self.unlock_fails = unlock_fails  # simulate a connection lost mid-run
         self.autocommit = False
         self.executed = []
 
@@ -325,6 +330,43 @@ def test_advisory_lock_released_even_when_body_fails():
         with migrate.advisory_lock(conn):
             raise RuntimeError("migration failed")
     assert "advisory_unlock" in conn.executed[-1]
+
+
+def test_failed_unlock_does_not_hide_the_original_error():
+    # Connection lost mid-run: the unlock fails too, but the caller must
+    # still see the real MigrationError, not the OperationalError.
+    conn = FakeConn(lock_free=True, unlock_fails=True)
+    with pytest.raises(migrate.MigrationError, match="V002 failed"):
+        with migrate.advisory_lock(conn):
+            raise migrate.MigrationError("V002 failed")
+
+
+def test_no_unlock_attempt_on_closed_connection():
+    conn = FakeConn(lock_free=True)
+    with migrate.advisory_lock(conn):
+        conn.closed = 2  # psycopg2 marks a broken connection as closed
+    assert not any("advisory_unlock" in s for s in conn.executed)
+
+
+# ------------------------------------------- secrets never reach the logs
+@pytest.mark.parametrize("bad", [
+    "host=ep-x-pooler.neon.tech password=FakePw999 dbname",  # missing "="
+    "host=ep-x-pooler.neon.tech password='FakePw999",       # unterminated quote
+])
+def test_malformed_connection_string_error_hides_the_value(bad):
+    with pytest.raises(migrate.MigrationError) as info:
+        migrate.to_direct_dsn(bad)
+    assert "FakePw999" not in str(info.value)
+    assert info.value.__suppress_context__  # original libpq message dropped
+
+
+def test_main_reports_malformed_url_as_one_clean_line(monkeypatch, capsys):
+    monkeypatch.setattr(migrate, "load_dotenv", lambda: None)  # ignore the real .env
+    monkeypatch.setenv("TEST_DATABASE_URL", "host=h password=FakePw999 dbname")
+    assert migrate.main([]) == 1
+    err = capsys.readouterr().err
+    assert err.startswith("ERROR: TEST_DATABASE_URL:")
+    assert "FakePw999" not in err
 
 
 # -------------------------------------------------- the repo's real files
