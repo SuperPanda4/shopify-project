@@ -65,7 +65,8 @@ cursor is created in `etl/db.py`.
 
 ## 2. Data model & DB integrity
 - Only the core schema: `dim_merchants`, `dim_customers`, `dim_products`,
-  `fact_orders`, `fact_order_items`, `fact_ad_spend_daily`. New tables need a
+  `fact_orders`, `fact_order_items`, `fact_refunds`, `fact_ad_spend_daily`.
+  Child-table PKs/FKs include `merchant_id` (composite tenant keys). New tables need a
   clear reason.
 - All ad platforms (Meta, TikTok, Google Ads) land in `fact_ad_spend_daily`,
   split only by `channel`. No per-platform tables.

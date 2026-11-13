@@ -6,7 +6,8 @@ from pathlib import Path
 import psycopg2
 from psycopg2.extras import execute_values
 from faker import Faker
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from dotenv import load_dotenv
 
 # The schema comes from the migration runner (scripts/migrate.py), which
@@ -69,15 +70,22 @@ def seed(conn):
         VALUES %s
         ON CONFLICT (merchant_id) DO UPDATE SET
             store_name = EXCLUDED.store_name,
-            myshopify_domain = EXCLUDED.myshopify_domain;
+            myshopify_domain = EXCLUDED.myshopify_domain,
+            currency = EXCLUDED.currency,
+            timezone = EXCLUDED.timezone;
         """,
         merchants
     )
 
-    end_date = datetime.utcnow()
+    # Timezone-aware "now" in UTC: order/refund timestamps are real instants
+    # (TIMESTAMPTZ), and their business dates are derived per merchant below.
+    end_date = datetime.now(timezone.utc)
 
-    for merchant_id, store_name, _, _, _ in merchants:
+    for merchant_id, store_name, _, currency, tz_name in merchants:
         print(f"Seeding data for merchant {merchant_id} ({store_name})...")
+        # order_date / refund_date are the merchant's LOCAL dates (same rule
+        # as etl/extract_shopify.py), not the UTC date of the timestamp.
+        shop_tz = ZoneInfo(tz_name)
 
         # --- 2. Seed Products ---
         products = []
@@ -94,7 +102,7 @@ def seed(conn):
             """
             INSERT INTO dim_products (variant_id, merchant_id, product_id, title, sku, retail_price, cogs)
             VALUES %s
-            ON CONFLICT (variant_id) DO UPDATE SET
+            ON CONFLICT (merchant_id, variant_id) DO UPDATE SET
                 retail_price = EXCLUDED.retail_price,
                 cogs = EXCLUDED.cogs;
             """,
@@ -104,20 +112,26 @@ def seed(conn):
         # --- 3. Seed Customers & Orders ---
         customers = []
         orders = []
+        refunds = []
 
-        for _ in range(75):
-            customer_id = int(f"{merchant_id}{fake.random_int(min=1000, max=9999)}")
-            order_date_obj = end_date - timedelta(days=random.randint(0, 30))
+        # Distinct ids within this batch: a duplicate key inside one
+        # INSERT ... ON CONFLICT DO UPDATE statement is an error
+        # ("cannot affect row a second time"), so sample without replacement.
+        customer_suffixes = random.sample(range(1000, 10000), 75)
+        order_suffixes = random.sample(range(10000, 100000), 75)
+
+        for customer_suffix, order_suffix in zip(customer_suffixes, order_suffixes):
+            customer_id = int(f"{merchant_id}{customer_suffix}")
+            order_ts = end_date - timedelta(days=random.randint(0, 30), minutes=random.randint(0, 1439))
             retail = round(random.uniform(30.0, 160.0), 2)
 
+            # Lifetime metrics (first order, order count, spend) are no longer
+            # stored here; view_customer_metrics derives them from the facts.
             customers.append((
                 customer_id,
                 merchant_id,
                 fake.sha256()[:64],
-                order_date_obj,
-                order_date_obj.date(),
-                1,
-                retail,
+                order_ts,
                 fake.country_code()
             ))
 
@@ -127,20 +141,20 @@ def seed(conn):
             shipping_collected = 6.00
             shipping_cost = 5.20
 
-            status = random.choices(["paid", "refunded"], weights=[0.92, 0.08])[0]
-            refund = retail if status == "refunded" else 0.00
-            order_id = int(f"{merchant_id}{fake.random_int(min=10000, max=99999)}")
+            status = random.choices(
+                ["paid", "partially_refunded", "refunded"], weights=[0.86, 0.06, 0.08]
+            )[0]
+            order_id = int(f"{merchant_id}{order_suffix}")
 
             orders.append((
                 order_id,
                 merchant_id,
                 customer_id,
-                order_date_obj,
-                order_date_obj.date(),
+                order_ts,
+                order_ts.astimezone(shop_tz).date(),
                 status,
                 retail,
                 0.00,
-                refund,
                 tax,
                 shipping_collected,
                 shipping_cost,
@@ -149,14 +163,30 @@ def seed(conn):
                 True
             ))
 
+            # Refunds are their own rows, dated when the money went back
+            # (1-10 days after the order, never in the future). A refunded
+            # order returns everything; a partial refund 30-50%.
+            if status != "paid":
+                refund_ts = min(order_ts + timedelta(days=random.randint(1, 10)), end_date)
+                amount = retail if status == "refunded" else round(retail * random.uniform(0.3, 0.5), 2)
+                refunds.append((
+                    int(f"{order_id}1"),
+                    merchant_id,
+                    order_id,
+                    refund_ts,
+                    refund_ts.astimezone(shop_tz).date(),
+                    amount,
+                    random.choice(["damaged", "wrong size", None]),
+                ))
+
         execute_values(
             cur,
             """
-            INSERT INTO dim_customers (customer_id, merchant_id, email_hash, created_at, first_order_date, total_orders_count, total_spend, country_code)
+            INSERT INTO dim_customers (customer_id, merchant_id, email_hash, created_at, country_code)
             VALUES %s
-            ON CONFLICT (customer_id) DO UPDATE SET
-                total_spend = EXCLUDED.total_spend,
-                total_orders_count = EXCLUDED.total_orders_count;
+            ON CONFLICT (merchant_id, customer_id) DO UPDATE SET
+                email_hash = EXCLUDED.email_hash,
+                country_code = EXCLUDED.country_code;
             """,
             customers
         )
@@ -166,16 +196,32 @@ def seed(conn):
             """
             INSERT INTO fact_orders (
                 order_id, merchant_id, customer_id, order_timestamp, order_date, financial_status,
-                gross_sales, discount_amount, refund_amount, tax_amount, shipping_collected,
+                gross_sales, discount_amount, tax_amount, shipping_collected,
                 shipping_cost, cogs_total, gateway_fee_est, is_first_order
             )
             VALUES %s
-            ON CONFLICT (order_id) DO UPDATE SET
-                financial_status = EXCLUDED.financial_status,
-                refund_amount = EXCLUDED.refund_amount;
+            ON CONFLICT (merchant_id, order_id) DO UPDATE SET
+                financial_status = EXCLUDED.financial_status;
             """,
             orders
         )
+
+        # After the orders: each refund's foreign key needs its order row.
+        if refunds:
+            execute_values(
+                cur,
+                """
+                INSERT INTO fact_refunds (
+                    refund_id, merchant_id, order_id, refund_timestamp, refund_date,
+                    refund_amount, note
+                )
+                VALUES %s
+                ON CONFLICT (merchant_id, refund_id) DO UPDATE SET
+                    refund_amount = EXCLUDED.refund_amount,
+                    refund_date = EXCLUDED.refund_date;
+                """,
+                refunds
+            )
 
         # --- 4. Seed Order Items ---
         order_items = []
@@ -214,7 +260,7 @@ def seed(conn):
                 quantity, unit_price, unit_cogs, line_discount, line_total_net
             )
             VALUES %s
-            ON CONFLICT (line_item_id) DO UPDATE SET
+            ON CONFLICT (merchant_id, line_item_id) DO UPDATE SET
                 quantity = EXCLUDED.quantity,
                 line_total_net = EXCLUDED.line_total_net;
             """,
@@ -224,7 +270,7 @@ def seed(conn):
         # --- 5. Seed Ad Spend ---
         ad_spend = []
         for days_ago in range(31):
-            spend_date = (end_date - timedelta(days=days_ago)).date()
+            spend_date = (end_date.astimezone(shop_tz) - timedelta(days=days_ago)).date()
             daily_spend = round(random.uniform(60.0, 220.0), 2)
             impressions = int(daily_spend * random.uniform(85, 115))
             clicks = int(impressions * 0.022)
@@ -240,22 +286,44 @@ def seed(conn):
                 "CAMP01",
                 f"{store_name} - Retargeting & Lookalike",
                 daily_spend,
+                currency,  # same as the shop: netted in view_daily_summary
                 impressions,
                 clicks,
                 meta_conv,
                 meta_rev
             ))
 
+            # Merchant 1002 also runs a small TikTok account billed in CAD,
+            # so the test DB exercises the foreign-currency path of
+            # view_daily_summary (shown in foreign_ad_spend, not netted).
+            if merchant_id == 1002 and days_ago % 3 == 0:
+                tiktok_spend = round(random.uniform(15.0, 40.0), 2)
+                ad_spend.append((
+                    f"{merchant_id}_TikTok_{spend_date}_CAMP02",
+                    merchant_id,
+                    spend_date,
+                    "TikTok",
+                    "CAMP02",
+                    f"{store_name} - TikTok Spark Ads (CAD account)",
+                    tiktok_spend,
+                    "CAD",
+                    int(tiktok_spend * 300),
+                    int(tiktok_spend * 4),
+                    0,
+                    0.00
+                ))
+
         execute_values(
             cur,
             """
             INSERT INTO fact_ad_spend_daily (
                 spend_id, merchant_id, spend_date, channel, campaign_id, campaign_name,
-                ad_spend, impressions, clicks, meta_reported_conv, meta_reported_rev
+                ad_spend, currency, impressions, clicks, meta_reported_conv, meta_reported_rev
             )
             VALUES %s
             ON CONFLICT (spend_id) DO UPDATE SET
                 ad_spend = EXCLUDED.ad_spend,
+                currency = EXCLUDED.currency,
                 impressions = EXCLUDED.impressions,
                 clicks = EXCLUDED.clicks,
                 meta_reported_conv = EXCLUDED.meta_reported_conv,

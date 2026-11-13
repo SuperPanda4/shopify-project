@@ -7,18 +7,24 @@ These rules must be consulted before every action in this repository.
 * **Never query, modify, or drop tables on the Production Database.** Always use `TEST_DATABASE_URL` or local test branches.
   *Sole exception:* a manual schema deploy run by the project owner per docs/database-sop.md §2. AI agents and CI/CD never run it.
 * **Never execute destructive SQL statements** (`DROP TABLE`, `TRUNCATE`, `DELETE FROM`) without explicit user confirmation.
+* **Never hard-delete a product row (`dim_products`) in production.** Order line items reference products for COGS and product history; a deleted product would leave those lines without a product (their `variant_id` is set to NULL). Keep products removed in Shopify as rows (a soft-delete flag is planned, see docs/todo.md). Deleting products on the test DB is fine.
 * **Idempotency First:** All data ingestion and seeding scripts must use idempotent upsert logic (`ON CONFLICT (...) DO UPDATE`) to prevent duplicate key errors or data corruption.
 
 ## 2. Multi-Tenant Architecture Rules
 * **Strict Isolation:** Every table (dimensions and facts) must maintain a foreign key reference to `dim_merchants(merchant_id)` with `ON DELETE CASCADE`.
   *Sole exception:* `schema_migrations` (migration-runner bookkeeping, no tenant data; see docs/database-sop.md §2).
+* **Composite Tenant Keys:** Every child table's primary key is `(merchant_id, <id>)`, and every foreign key between tenant tables includes `merchant_id`, e.g. `FOREIGN KEY (merchant_id, order_id) REFERENCES fact_orders (merchant_id, order_id)`. This lets the database reject a row of merchant A that points at merchant B's data. ETL `ON CONFLICT` targets use the same composite key. A nullable link that must survive its parent's deletion uses `ON DELETE SET NULL (<id column>)`, never plain `SET NULL` (which would also null `merchant_id`).
 * **Tenant Scoping:** All analytical queries, API extractions, and dashboard views must be explicitly filtered or partitioned by `merchant_id` to prevent cross-tenant data leakage.
 
 ## 3. Data Model & Schema Standards
 * Adhere strictly to the established Core Schema:
   * **Dimensions:** `dim_merchants`, `dim_customers`, `dim_products`
-  * **Facts:** `fact_orders`, `fact_order_items`, `fact_ad_spend_daily`
-* **Unified Ad Spend:** All external marketing platforms (Meta, TikTok, Google Ads) must normalize metrics into `fact_ad_spend_daily`, differentiated only by the `channel` column.
+  * **Facts:** `fact_orders`, `fact_order_items`, `fact_refunds`, `fact_ad_spend_daily`
+* **Unified Ad Spend:** All external marketing platforms (Meta, TikTok, Google Ads) must normalize metrics into `fact_ad_spend_daily`, differentiated only by the `channel` column. Every row carries the ad account's own `currency`; never assume it matches the shop's.
+* **Refunds:** Each refund is one row in `fact_refunds`, dated by its own `refund_date`. Never store or update a refund total on `fact_orders`: a later refund must reduce the period it happened in, not rewrite the order's original period.
+* **Merchant-Local Dates:** Business dates (`order_date`, `refund_date`) are derived from the timestamp and `dim_merchants.timezone`, never by slicing an API timestamp string.
+* **No Silent Defaults:** Columns that label money or time (`currency`, `timezone`) are `NOT NULL` without a default, so a missing value fails the load instead of mislabelling data.
+* **No Stored Aggregates:** Values derivable from the fact tables (lifetime order counts, spend, first order date) are computed in a repeatable view (`sql/repeatable/`), not stored on dimension rows where they go stale.
 
 ## 4. Code Quality & Execution Standards
 * **Language/Stack:** Python 3.11+, `psycopg2` (with `execute_values` for bulk operations), and `pytest` for testing.

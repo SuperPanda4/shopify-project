@@ -11,7 +11,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import requests
 
-from etl.ad_spend import META, AdSpendRow, to_count, to_date, to_money, upsert_ad_spend
+from etl.ad_spend import META, AdSpendRow, to_count, to_currency, to_date, to_money, upsert_ad_spend
 from etl.db import get_db_connection, get_merchant_id
 
 PURCHASE_ACTIONS = ("purchase", "omni_purchase")
@@ -34,6 +34,8 @@ def normalize_meta_rows(insights: List[dict], merchant_id: int) -> List[AdSpendR
             campaign_id=str(row["campaign_id"]),
             campaign_name=row.get("campaign_name") or "Unknown Campaign",
             ad_spend=to_money(row.get("spend")),
+            # The ad account's billing currency (may differ from the shop's).
+            currency=to_currency(row.get("account_currency")),
             impressions=to_count(row.get("impressions")),
             clicks=to_count(row.get("clicks")),
             platform_conversions=to_count(_first_action_value(row.get("actions"))),
@@ -56,7 +58,7 @@ def fetch_meta_insights(start_date, end_date) -> List[dict]:
         "level": "campaign",
         "time_range": json.dumps({"since": start_date.isoformat(), "until": end_date.isoformat()}),
         "time_increment": 1,  # daily breakdown
-        "fields": "campaign_id,campaign_name,spend,impressions,clicks,actions,action_values",
+        "fields": "campaign_id,campaign_name,spend,account_currency,impressions,clicks,actions,action_values",
         "limit": 100,
     }
 

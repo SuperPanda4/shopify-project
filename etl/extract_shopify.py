@@ -1,11 +1,13 @@
-"""Shopify Admin API orders -> fact_orders.
+"""Shopify Admin API orders -> fact_orders (+ their refunds -> fact_refunds).
 
 Run:  python -m etl.extract_shopify
 """
 import os
 import requests
+from decimal import Decimal
 from psycopg2.extras import execute_values
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 # Shared helpers: DB connection from DATABASE_URL, tenant id from MERCHANT_ID.
 from etl.db import get_db_connection, get_merchant_id
@@ -19,6 +21,66 @@ HEADERS = {
     "Content-Type": "application/json"
 }
 
+
+def get_merchant_timezone(cur, merchant_id: int) -> str:
+    """The merchant's IANA timezone from dim_merchants (e.g. 'America/New_York').
+
+    Business dates (order_date, refund_date) are the merchant's LOCAL dates,
+    so they are derived from this timezone, never from whatever offset an API
+    happens to send. Raises if the merchant is missing: loading orders for an
+    unknown tenant would fail on the foreign key anyway.
+    """
+    cur.execute("SELECT timezone FROM dim_merchants WHERE merchant_id = %s", (merchant_id,))
+    row = cur.fetchone()
+    if not row or not row[0]:
+        raise ValueError(f"Merchant {merchant_id} not found in dim_merchants (or has no timezone).")
+    return row[0]
+
+
+def local_date(timestamp: str, tz_name: str) -> date:
+    """Convert an ISO-8601 timestamp to its calendar date in `tz_name`.
+
+    Example: "2026-01-31T23:30:00-05:00" is 2026-02-01 04:30 UTC.
+      - shop in America/New_York -> 2026-01-31 (the merchant's day)
+      - shop in Europe/Berlin    -> 2026-02-01
+    Slicing the string (timestamp[:10]) only gives the right answer when the
+    API happens to send shop-local offsets; this does not depend on that.
+    """
+    moment = datetime.fromisoformat(timestamp)  # Python 3.11+: accepts "Z" too
+    if moment.tzinfo is None:
+        # Without an offset the instant is ambiguous; refuse instead of guessing.
+        raise ValueError(f"Timestamp without UTC offset: {timestamp!r}")
+    return moment.astimezone(ZoneInfo(tz_name)).date()
+
+
+def refund_records(order: dict, merchant_id: int, tz_name: str) -> list:
+    """fact_refunds rows for one Shopify order payload (one row per refund).
+
+    refund_amount = merchandise value refunded: the sum of
+    refund_line_items[].subtotal (after discounts, excluding tax). That is the
+    figure net sales subtracts. Shipping refunds and order adjustments are not
+    included yet (docs/todo.md).
+    """
+    records = []
+    for refund in order.get("refunds") or []:
+        amount = sum(
+            (Decimal(str(item.get("subtotal") or "0")) for item in refund.get("refund_line_items") or []),
+            Decimal("0.00"),
+        )
+        records.append((
+            refund["id"],
+            merchant_id,
+            order["id"],
+            refund["created_at"],
+            # Dated when the money went back, in the shop's timezone, so a
+            # later refund never rewrites the order day's figures.
+            local_date(refund["created_at"], tz_name),
+            amount,
+            refund.get("note"),
+        ))
+    return records
+
+
 def extract_and_load_orders(days_back=7):
     # Tenant this store belongs to. fact_orders.merchant_id is NOT NULL and
     # every row must carry it, or the insert fails / data loses its tenant.
@@ -29,6 +91,8 @@ def extract_and_load_orders(days_back=7):
 
     conn = get_db_connection()
     cur = conn.cursor()
+    # Read once per run: every order of this store uses the same timezone.
+    tz_name = get_merchant_timezone(cur, merchant_id)
 
     while url:
         # timeout so a stalled Shopify call cannot hang the job forever
@@ -41,6 +105,7 @@ def extract_and_load_orders(days_back=7):
             break
 
         order_records = []
+        refund_rows = []
         for order in orders:
             # Guest checkouts arrive as "customer": null. order.get("customer", {})
             # would then return None (the key exists), so `or {}` normalizes both
@@ -48,16 +113,18 @@ def extract_and_load_orders(days_back=7):
             # A guest order loads with customer_id = NULL (allowed by fact_orders).
             customer = order.get("customer") or {}
             customer_id = customer.get("id")
-            order_date = order["created_at"][:10]
+            # The merchant's local date, derived from the instant + the shop's
+            # timezone (see local_date), not from the string's own offset.
+            order_date = local_date(order["created_at"], tz_name)
             gross_sales = float(order.get("total_line_items_price", 0.00))
             discount_amount = float(order.get("total_discounts", 0.00))
             tax_amount = float(order.get("total_tax", 0.00))
             shipping_collected = float(order.get("total_shipping_price_set", {}).get("shop_money", {}).get("amount", 0.00))
-            
+
             # Simple payment gateway estimation (2.9% + 0.30 standard Stripe/Shopify Pay rate)
             total_price = float(order.get("total_price", 0.00))
             est_fee = round((total_price * 0.029) + 0.30, 2) if total_price > 0 else 0.00
-            
+
             # Uses the null-safe `customer` dict above. A guest has no order
             # history, so orders_count defaults to 1 and the order counts as first.
             is_first_order = customer.get("orders_count", 1) == 1
@@ -71,27 +138,46 @@ def extract_and_load_orders(days_back=7):
                 order["financial_status"],
                 gross_sales,
                 discount_amount,
-                0.00, # refund_amount updated via webhook or separate refund sync
                 tax_amount,
                 shipping_collected,
                 est_fee,
                 is_first_order
             ))
+            # Refunds come embedded in the order payload; each becomes its
+            # own fact_refunds row dated on the refund day.
+            refund_rows.extend(refund_records(order, merchant_id, tz_name))
 
-        # Upsert into PostgreSQL
+        # Upsert into PostgreSQL. The conflict target is the composite tenant
+        # key (merchant_id, order_id), matching the primary key.
         upsert_query = """
         INSERT INTO fact_orders (
             order_id, merchant_id, customer_id, order_timestamp, order_date,
-            financial_status, gross_sales, discount_amount, refund_amount, 
+            financial_status, gross_sales, discount_amount,
             tax_amount, shipping_collected, gateway_fee_est, is_first_order
         ) VALUES %s
-        ON CONFLICT (order_id) DO UPDATE SET
+        ON CONFLICT (merchant_id, order_id) DO UPDATE SET
             financial_status = EXCLUDED.financial_status,
             gross_sales = EXCLUDED.gross_sales,
             discount_amount = EXCLUDED.discount_amount,
             tax_amount = EXCLUDED.tax_amount;
         """
         execute_values(cur, upsert_query, order_records)
+
+        # Refunds after their orders (the foreign key needs the order row).
+        # Same transaction, so a page's orders and refunds commit together.
+        if refund_rows:
+            refund_upsert = """
+            INSERT INTO fact_refunds (
+                refund_id, merchant_id, order_id, refund_timestamp, refund_date,
+                refund_amount, note
+            ) VALUES %s
+            ON CONFLICT (merchant_id, refund_id) DO UPDATE SET
+                refund_timestamp = EXCLUDED.refund_timestamp,
+                refund_date = EXCLUDED.refund_date,
+                refund_amount = EXCLUDED.refund_amount,
+                note = EXCLUDED.note;
+            """
+            execute_values(cur, refund_upsert, refund_rows)
         conn.commit()
 
         # Handle Shopify cursor pagination

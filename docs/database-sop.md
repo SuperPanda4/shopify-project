@@ -22,6 +22,7 @@ describes how this changes after launch.
 |---|---|---|---|
 | `sql/tables.sql` | Tables (`dim_*`, `fact_*`) and indexes | First | **Yes**. Tables hold data. |
 | `sql/repeatable/R__view_daily_summary.sql` | `view_daily_summary` | After `tables.sql` | **No**. A view is only a saved query. |
+| `sql/repeatable/R__view_customer_metrics.sql` | `view_customer_metrics` (lifetime customer figures) | After `tables.sql` | **No**. A view is only a saved query. |
 | `scripts/migrate.py` | The migration runner, which applies all of the above | Locally and from CI/CD | Writes only `schema_migrations` |
 | `scripts/seed_mock_data.py` | Fake data. It calls the runner first for the schema. | Nightly on the **test DB** (`daily_seed.yml`) | Mock only |
 
@@ -32,11 +33,11 @@ Shopify / Meta / Google / TikTok APIs
             │  etl/*.py  (idempotent upserts)
             ▼
    dim_merchants ─┬─ dim_customers, dim_products        ← tables.sql (data)
-                  └─ fact_orders, fact_order_items,
+                  └─ fact_orders, fact_order_items, fact_refunds,
                      fact_ad_spend_daily
             │
             ▼
-   view_daily_summary                                    ← sql/repeatable/ (no data)
+   view_daily_summary, view_customer_metrics             ← sql/repeatable/ (no data)
 ```
 
 ### Why tables and views are split
@@ -175,11 +176,11 @@ terminal only for the length of the deploy:
 The runner drops and recreates the view inside one transaction. If the new
 definition has an error, the old view stays in place.
 
-**Example: add `total_refunds` to the view**
+**Example: add average order value to the view**
 
 ```sql
--- in the final SELECT of R__view_daily_summary.sql
-COALESCE(s.total_refunds, 0.00) AS total_refunds,
+-- in the final SELECT of R__view_daily_summary.sql (appended at the end)
+round(COALESCE(o.order_sales, 0.00) / NULLIF(o.total_orders, 0), 2) AS avg_order_value,
 ```
 
 Then re-run the file. No table is touched.
@@ -205,11 +206,11 @@ column in `tables.sql` does nothing on its own. The table must be recreated.
 
    ```sql
    -- Views first: they depend on the tables.
-   DROP VIEW IF EXISTS view_daily_summary;
-   -- All six tables in ONE statement: Postgres works out the order itself
+   DROP VIEW IF EXISTS view_daily_summary, view_customer_metrics;
+   -- All seven tables in ONE statement: Postgres works out the order itself
    -- (children before parents). No CASCADE, so nothing outside this list
    -- can be dropped by accident.
-   DROP TABLE fact_order_items, fact_orders, fact_ad_spend_daily,
+   DROP TABLE fact_refunds, fact_order_items, fact_orders, fact_ad_spend_daily,
               dim_customers, dim_products, dim_merchants;
    ```
 3. Run `python scripts/migrate.py`. It recreates the tables and every view.

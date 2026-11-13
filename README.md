@@ -114,7 +114,7 @@ python -m etl.extract_tiktok --days 30
 ├── etl/                          # Extract-and-load pipelines
 │   ├── db.py                     # DB connection + MERCHANT_ID helper
 │   ├── ad_spend.py               # Shared ad-spend model + upsert into fact_ad_spend_daily
-│   ├── extract_shopify.py        # Shopify Admin API   -> fact_orders
+│   ├── extract_shopify.py        # Shopify Admin API   -> fact_orders, fact_refunds
 │   ├── extract_meta.py           # Meta Marketing API  -> fact_ad_spend_daily
 │   ├── extract_google_ads.py     # Google Ads API      -> fact_ad_spend_daily
 │   └── extract_tiktok.py         # TikTok Business API -> fact_ad_spend_daily
@@ -125,10 +125,11 @@ python -m etl.extract_tiktok --days 30
 ├── sql/
 │   ├── tables.sql                # Schema: dims, facts, indexes
 │   └── repeatable/
-│       └── R__view_daily_summary.sql  # View; re-runnable, run after tables.sql
+│       ├── R__view_customer_metrics.sql  # View: lifetime figures per customer
+│       └── R__view_daily_summary.sql     # View: daily profit metrics per merchant
 ├── tests/
 │   ├── test_ad_spend_normalize.py
-│   └── test_extract_shopify.py   # Guest-checkout regression tests (offline)
+│   └── test_extract_shopify.py   # Guest checkout, local dates, refunds (offline)
 ├── docs/
 │   ├── rules.md                  # Project rules (also read by the AI reviewer)
 │   ├── database-sop.md           # How to deploy / change tables and views
@@ -156,13 +157,18 @@ TikTok ──┘   (tagged merchant_id)  └────────────
 
 | Object | Grain | Notes |
 |---|---|---|
-| `dim_merchants` | one row per store | Tenant table. Every other table has a `merchant_id`. |
-| `dim_customers` | one row per customer | Lifetime orders and spend. |
+| `dim_merchants` | one row per store | Tenant table. Every other table has a `merchant_id`. `currency` and `timezone` are required. |
+| `dim_customers` | one row per customer | Who the customer is. Lifetime figures are in `view_customer_metrics`. |
 | `dim_products` | one row per variant | Retail price and **COGS**. |
-| `fact_orders` | one row per order | Gross sales, discounts, refunds, shipping, fees. |
+| `fact_orders` | one row per order | Gross sales, discounts, shipping, fees. `order_date` is the shop-local date. |
 | `fact_order_items` | one row per line item | Basket and product analysis. |
+| `fact_refunds` | one row per refund | Refund amount, dated on the shop-local refund day. |
 | `fact_ad_spend_daily` | merchant × channel × campaign × day | Holds every ad platform, told apart by `channel`. |
-| `view_daily_summary` | one row per merchant per day | Net sales, ad spend, contribution margin, MER, CAC. Always filter by `merchant_id`. |
+| `view_daily_summary` | one row per merchant per day | Net sales (refunds counted on their own day), ad spend, contribution margin, MER, CAC. Always filter by `merchant_id`. |
+| `view_customer_metrics` | one row per customer | First/last order date, order count, net spend, refunds. Always filter by `merchant_id`. |
+
+Child-table keys are `(merchant_id, <id>)`, so a row can only reference data of
+its own merchant (see `docs/rules.md` §2).
 
 The full column-level glossary is in `docs/Database Object Glossary.xlsx`.
 
@@ -187,7 +193,10 @@ translates its own JSON into an `AdSpendRow` (`etl/ad_spend.py`). The shared
   for the same days updates rows in place and never duplicates them.
 - `meta_reported_conv` / `meta_reported_rev` keep their original names. They
   store the **platform-reported** figures for whichever channel the row is from.
-- Spend is stored in each ad account's own currency.
+- Spend is stored in each ad account's own currency, in the `currency` column
+  (Meta `account_currency`, Google `customer.currency_code`, TikTok advertiser
+  `currency`). `view_daily_summary` only nets spend in the shop's currency;
+  other currencies are listed in its `foreign_ad_spend` column.
 
 To add another platform (Pinterest, Snapchat, ...), write a
 `fetch_*` + `normalize_*` pair that returns `AdSpendRow`s and call

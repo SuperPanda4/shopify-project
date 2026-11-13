@@ -27,12 +27,14 @@ from typing import Iterator, List, Tuple
 
 import requests
 
-from etl.ad_spend import TIKTOK, AdSpendRow, to_count, to_date, to_money, upsert_ad_spend
+from etl.ad_spend import TIKTOK, AdSpendRow, to_count, to_currency, to_date, to_money, upsert_ad_spend
 from etl.db import get_db_connection, get_merchant_id
 
 # Override TIKTOK_API_BASE_URL with https://sandbox-ads.tiktok.com to test against the sandbox.
 API_BASE_URL = os.getenv("TIKTOK_API_BASE_URL", "https://business-api.tiktok.com").rstrip("/")
 REPORT_URL = f"{API_BASE_URL}/open_api/v1.3/report/integrated/get/"
+# Advertiser details; used only to read the ad account's billing currency.
+ADVERTISER_INFO_URL = f"{API_BASE_URL}/open_api/v1.3/advertiser/info/"
 MAX_DAYS_PER_REQUEST = 30  # TikTok's limit when grouping by stat_time_day
 PAGE_SIZE = 1000
 
@@ -51,6 +53,28 @@ def date_windows(start_date, end_date, size=MAX_DAYS_PER_REQUEST) -> Iterator[tu
         window_end = min(cursor + timedelta(days=size - 1), end_date)
         yield cursor, window_end
         cursor = window_end + timedelta(days=1)
+
+
+def fetch_advertiser_currency() -> str:
+    """The ad account's billing currency (ISO 4217).
+
+    The integrated report returns spend without a currency, so read it once
+    from the advertiser itself. to_currency() raises if it is missing.
+    """
+    advertiser_id = os.environ["TIKTOK_ADVERTISER_ID"]
+    response = requests.get(
+        ADVERTISER_INFO_URL,
+        headers={"Access-Token": os.environ["TIKTOK_ACCESS_TOKEN"]},
+        params={"advertiser_ids": json.dumps([advertiser_id]), "fields": json.dumps(["currency"])},
+        timeout=60,
+    )
+    response.raise_for_status()
+    payload = response.json()
+    # TikTok returns HTTP 200 with a non-zero `code` on errors.
+    if payload.get("code") != 0:
+        raise RuntimeError(f"TikTok API error {payload.get('code')}: {payload.get('message')}")
+    advertisers = payload.get("data", {}).get("list", [])
+    return to_currency(advertisers[0].get("currency") if advertisers else None)
 
 
 def fetch_tiktok_rows(start_date, end_date) -> List[dict]:
@@ -89,8 +113,12 @@ def fetch_tiktok_rows(start_date, end_date) -> List[dict]:
     return rows
 
 
-def normalize_tiktok_rows(report_rows: List[dict], merchant_id: int) -> List[AdSpendRow]:
-    """Map integrated-report rows to AdSpendRow. TikTok sends numbers as strings."""
+def normalize_tiktok_rows(report_rows: List[dict], merchant_id: int, currency: str) -> List[AdSpendRow]:
+    """Map integrated-report rows to AdSpendRow. TikTok sends numbers as strings.
+
+    `currency` is the advertiser's billing currency (fetch_advertiser_currency);
+    every row of one advertiser shares it.
+    """
     conv_metric, rev_metric = _metric_names()
     rows = []
     for r in report_rows:
@@ -104,6 +132,7 @@ def normalize_tiktok_rows(report_rows: List[dict], merchant_id: int) -> List[AdS
                 campaign_id=str(dims["campaign_id"]),
                 campaign_name=m.get("campaign_name") or "Unknown Campaign",
                 ad_spend=to_money(m.get("spend")),
+                currency=to_currency(currency),
                 impressions=to_count(m.get("impressions")),
                 clicks=to_count(m.get("clicks")),
                 platform_conversions=to_count(m.get(conv_metric)),
@@ -118,7 +147,9 @@ def run(days_back: int = 7) -> int:
     end_date = datetime.now(timezone.utc).date()
     start_date = end_date - timedelta(days=days_back)
 
-    rows = normalize_tiktok_rows(fetch_tiktok_rows(start_date, end_date), merchant_id)
+    rows = normalize_tiktok_rows(
+        fetch_tiktok_rows(start_date, end_date), merchant_id, fetch_advertiser_currency()
+    )
     conn = get_db_connection()
     try:
         written = upsert_ad_spend(conn, rows)

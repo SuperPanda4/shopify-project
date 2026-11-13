@@ -7,78 +7,120 @@
 -- NOTE: CREATE TABLE IF NOT EXISTS never alters a table that already exists.
 -- Editing a column here does nothing on an existing database until the table
 -- is recreated (pre-launch) or a versioned migration changes it (post-launch).
+--
+-- Composite tenant keys: every child table's primary key is
+-- (merchant_id, <id>), and every foreign key between tenant tables includes
+-- merchant_id. The database itself therefore rejects a row of merchant A that
+-- points at a customer, product or order of merchant B.
+--
+-- ON DELETE SET NULL (<column>): a composite foreign key with plain SET NULL
+-- would also null merchant_id (which is NOT NULL, so the delete would fail).
+-- The column list (PostgreSQL 15+) nulls only the entity id and keeps the
+-- tenant key.
 -- =============================================================================
 
 -- 1. Dim Merchants (tenant table: every other table references it)
+--    currency and timezone are required and have NO default: a default such as
+--    'USD' / 'UTC' would silently mislabel a merchant whose ETL forgot to set
+--    them. A missing value now fails the insert instead.
 CREATE TABLE IF NOT EXISTS dim_merchants (
     merchant_id         BIGINT PRIMARY KEY,
     store_name          VARCHAR(255) NOT NULL,
     myshopify_domain    VARCHAR(255) UNIQUE NOT NULL,
-    currency            VARCHAR(3) DEFAULT 'USD',
-    timezone            VARCHAR(64) DEFAULT 'UTC',
+    currency            VARCHAR(3) NOT NULL CHECK (currency ~ '^[A-Z]{3}$'),  -- ISO 4217, e.g. 'EUR'
+    timezone            VARCHAR(64) NOT NULL,   -- IANA name, e.g. 'America/New_York'; drives order_date / refund_date
     created_at          TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
 );
 
--- 2. Dim Customers (Tracks lifetime value & cohort data)
+-- 2. Dim Customers (who the customer is; NOT lifetime metrics)
+--    first_order_date, total_orders_count and total_spend are derived from
+--    fact_orders / fact_refunds and would go stale if stored here. They are
+--    computed on read by view_customer_metrics (sql/repeatable/).
 CREATE TABLE IF NOT EXISTS dim_customers (
-    customer_id         BIGINT PRIMARY KEY,
+    customer_id         BIGINT NOT NULL,
     merchant_id         BIGINT NOT NULL REFERENCES dim_merchants(merchant_id) ON DELETE CASCADE,
     email_hash          VARCHAR(64),
     created_at          TIMESTAMPTZ NOT NULL,
-    first_order_date    DATE,
-    total_orders_count  INT DEFAULT 0,
-    total_spend         NUMERIC(10, 2) DEFAULT 0.00,
-    country_code        VARCHAR(2)
+    country_code        VARCHAR(2),
+    PRIMARY KEY (merchant_id, customer_id)
 );
 
 -- 3. Dim Products (Crucial for Cost of Goods Sold / COGS)
+--    Never hard-delete a product row in production (docs/rules.md §1): order
+--    line items would lose their product link and COGS history.
 CREATE TABLE IF NOT EXISTS dim_products (
-    variant_id          BIGINT PRIMARY KEY,
+    variant_id          BIGINT NOT NULL,
     merchant_id         BIGINT NOT NULL REFERENCES dim_merchants(merchant_id) ON DELETE CASCADE,
     product_id          BIGINT NOT NULL,
     title               VARCHAR(255) NOT NULL,
     sku                 VARCHAR(100),
     retail_price        NUMERIC(10, 2) NOT NULL,
     cogs                NUMERIC(10, 2) DEFAULT 0.00,
-    updated_at          TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+    updated_at          TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (merchant_id, variant_id)
 );
 
 -- 4. Fact Orders (Financial transaction level)
+--    order_date is the order's date in the MERCHANT's timezone
+--    (dim_merchants.timezone), derived from order_timestamp by the ETL.
+--    Refunds are NOT stored here: they live in fact_refunds, one row per
+--    refund, dated when the money went back (see section 7).
+--    customer_id: deleting a customer (Shopify customers/redact webhook) keeps
+--    the order and only clears the link (ON DELETE SET NULL (customer_id)).
 CREATE TABLE IF NOT EXISTS fact_orders (
-    order_id            BIGINT PRIMARY KEY,
+    order_id            BIGINT NOT NULL,
     merchant_id         BIGINT NOT NULL REFERENCES dim_merchants(merchant_id) ON DELETE CASCADE,
-    customer_id         BIGINT REFERENCES dim_customers(customer_id),
+    customer_id         BIGINT,                 -- NULL = guest checkout or redacted customer
     order_timestamp     TIMESTAMPTZ NOT NULL,
-    order_date          DATE NOT NULL,
+    order_date          DATE NOT NULL,          -- shop-local date of order_timestamp
     financial_status    VARCHAR(32),
     gross_sales         NUMERIC(10, 2) NOT NULL,
     discount_amount     NUMERIC(10, 2) DEFAULT 0.00,
-    refund_amount       NUMERIC(10, 2) DEFAULT 0.00,
     tax_amount          NUMERIC(10, 2) DEFAULT 0.00,
     shipping_collected  NUMERIC(10, 2) DEFAULT 0.00,
     shipping_cost       NUMERIC(10, 2) DEFAULT 0.00,
     cogs_total          NUMERIC(10, 2) DEFAULT 0.00,
     gateway_fee_est     NUMERIC(10, 2) DEFAULT 0.00,
-    is_first_order      BOOLEAN DEFAULT FALSE
+    is_first_order      BOOLEAN DEFAULT FALSE,
+    PRIMARY KEY (merchant_id, order_id),
+    -- Same-tenant customer only. MATCH SIMPLE (the default) skips the check
+    -- when customer_id is NULL, so guest orders are allowed.
+    FOREIGN KEY (merchant_id, customer_id)
+        REFERENCES dim_customers (merchant_id, customer_id)
+        ON DELETE SET NULL (customer_id)
 );
 
 -- 5. Fact Order Line Items (Item-level detail for basket/product analysis)
 CREATE TABLE IF NOT EXISTS fact_order_items (
-    line_item_id        BIGINT PRIMARY KEY,
+    line_item_id        BIGINT NOT NULL,
     merchant_id         BIGINT NOT NULL REFERENCES dim_merchants(merchant_id) ON DELETE CASCADE,
-    order_id            BIGINT REFERENCES fact_orders(order_id) ON DELETE CASCADE,
-    variant_id          BIGINT REFERENCES dim_products(variant_id),
+    order_id            BIGINT NOT NULL,
+    variant_id          BIGINT,                 -- NULL = custom item or product no longer in dim_products
     quantity            INT NOT NULL,
     unit_price          NUMERIC(10, 2) NOT NULL,
     unit_cogs           NUMERIC(10, 2) DEFAULT 0.00,
     line_discount       NUMERIC(10, 2) DEFAULT 0.00,
-    line_total_net      NUMERIC(10, 2) NOT NULL
+    line_total_net      NUMERIC(10, 2) NOT NULL,
+    PRIMARY KEY (merchant_id, line_item_id),
+    -- Same-tenant order; the line item goes when its order goes.
+    FOREIGN KEY (merchant_id, order_id)
+        REFERENCES fact_orders (merchant_id, order_id)
+        ON DELETE CASCADE,
+    -- Same-tenant product. If a product row is ever deleted (test DB only:
+    -- production never hard-deletes products), keep the line item and clear
+    -- only the product link.
+    FOREIGN KEY (merchant_id, variant_id)
+        REFERENCES dim_products (merchant_id, variant_id)
+        ON DELETE SET NULL (variant_id)
 );
 
 -- 6. Fact Ad Spend (daily campaign performance for every ad channel:
 --    Meta, Google, TikTok, ... -- see etl/ad_spend.py).
 --    meta_reported_conv / meta_reported_rev hold the *platform-reported*
 --    conversions and revenue for whichever channel the row belongs to.
+--    currency is the AD ACCOUNT's billing currency, which can differ from the
+--    shop's (dim_merchants.currency). Required, no default: the view only
+--    nets spend against sales when the two currencies match.
 CREATE TABLE IF NOT EXISTS fact_ad_spend_daily (
     spend_id            VARCHAR(64) PRIMARY KEY,
     merchant_id         BIGINT NOT NULL REFERENCES dim_merchants(merchant_id) ON DELETE CASCADE,
@@ -87,6 +129,7 @@ CREATE TABLE IF NOT EXISTS fact_ad_spend_daily (
     campaign_id         VARCHAR(64) NOT NULL,
     campaign_name       VARCHAR(255) NOT NULL,
     ad_spend            NUMERIC(10, 2) NOT NULL,
+    currency            VARCHAR(3) NOT NULL CHECK (currency ~ '^[A-Z]{3}$'),  -- ISO 4217 code of ad_spend
     impressions         INT DEFAULT 0,
     clicks              INT DEFAULT 0,
     meta_reported_conv  INT DEFAULT 0,
@@ -94,8 +137,39 @@ CREATE TABLE IF NOT EXISTS fact_ad_spend_daily (
     load_ts             TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
 );
 
+-- 7. Fact Refunds (one row per refund, dated when the money went back)
+--    Why a separate table instead of a refund_amount column on fact_orders:
+--    a refund issued in March for a January order must reduce MARCH, not
+--    silently rewrite January's already-reported net sales. Multiple partial
+--    refunds also each keep their own date and reason.
+--    refund_amount = merchandise value refunded (Shopify: sum of
+--    refund_line_items[].subtotal, after discounts, excluding tax). This is
+--    the amount net sales subtracts. Shipping refunds and manual order
+--    adjustments are not included yet (see docs/todo.md).
+CREATE TABLE IF NOT EXISTS fact_refunds (
+    refund_id           BIGINT NOT NULL,
+    merchant_id         BIGINT NOT NULL REFERENCES dim_merchants(merchant_id) ON DELETE CASCADE,
+    order_id            BIGINT NOT NULL,
+    refund_timestamp    TIMESTAMPTZ NOT NULL,
+    refund_date         DATE NOT NULL,          -- shop-local date of refund_timestamp
+    refund_amount       NUMERIC(10, 2) NOT NULL,
+    note                TEXT,                   -- reason entered by the merchant, if any
+    PRIMARY KEY (merchant_id, refund_id),
+    -- Same-tenant order; refunds go when their order goes.
+    FOREIGN KEY (merchant_id, order_id)
+        REFERENCES fact_orders (merchant_id, order_id)
+        ON DELETE CASCADE
+);
+
 -- Create performance indexes for aggregation queries
 -- (Planned: switch to (merchant_id, date) composite indexes - see docs/todo.md.)
 CREATE INDEX IF NOT EXISTS idx_orders_date ON fact_orders(order_date);
 CREATE INDEX IF NOT EXISTS idx_spend_date ON fact_ad_spend_daily(spend_date);
 CREATE INDEX IF NOT EXISTS idx_order_items_merchant ON fact_order_items (merchant_id);
+-- Customer deletes (customers/redact) look up that customer's orders to
+-- SET NULL their customer_id; without this index each delete scans fact_orders.
+CREATE INDEX IF NOT EXISTS idx_orders_merchant_customer ON fact_orders (merchant_id, customer_id);
+-- view_daily_summary groups refunds per merchant per refund day.
+CREATE INDEX IF NOT EXISTS idx_refunds_merchant_date ON fact_refunds (merchant_id, refund_date);
+-- Deleting an order cascades to its refunds: find them without a full scan.
+CREATE INDEX IF NOT EXISTS idx_refunds_merchant_order ON fact_refunds (merchant_id, order_id);
