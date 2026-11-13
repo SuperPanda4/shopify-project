@@ -1,4 +1,7 @@
-"""Shopify Admin API orders -> fact_orders (+ their refunds -> fact_refunds).
+"""Shopify Admin API orders -> dim_customers, fact_orders, fact_refunds.
+
+Per page, in one transaction: the orders' customers, then the orders, then
+their refunds (each step's rows are referenced by the next step's FKs).
 
 Run:  python -m etl.extract_shopify
 """
@@ -81,6 +84,29 @@ def refund_records(order: dict, merchant_id: int, tz_name: str) -> list:
     return records
 
 
+def customer_record(order: dict, merchant_id: int):
+    """dim_customers row for the customer embedded in an order, or None for a guest.
+
+    fact_orders has a foreign key (merchant_id, customer_id) -> dim_customers,
+    so every non-guest order's customer must exist BEFORE the order is
+    inserted. The order payload already carries the fields we need:
+      - created_at: when the customer was created (falls back to the order's
+        created_at if Shopify omits it, since the column is NOT NULL);
+      - default_address.country_code: may be missing -> NULL.
+    email_hash is not filled here (no email is read or stored by this ETL).
+    """
+    customer = order.get("customer") or {}
+    if not customer.get("id"):
+        return None
+    address = customer.get("default_address") or {}
+    return (
+        customer["id"],
+        merchant_id,
+        customer.get("created_at") or order["created_at"],
+        address.get("country_code"),
+    )
+
+
 def extract_and_load_orders(days_back=7):
     # Tenant this store belongs to. fact_orders.merchant_id is NOT NULL and
     # every row must carry it, or the insert fails / data loses its tenant.
@@ -106,7 +132,17 @@ def extract_and_load_orders(days_back=7):
 
         order_records = []
         refund_rows = []
+        # Keyed by customer id: one customer can place several orders on the
+        # same page, and a duplicate key inside one INSERT ... ON CONFLICT
+        # DO UPDATE fails ("cannot affect row a second time").
+        customer_rows = {}
         for order in orders:
+            customer_row = customer_record(order, merchant_id)
+            if customer_row:
+                # Keep the FIRST row seen: a later order of the same customer
+                # may carry fewer details and must not overwrite them.
+                customer_rows.setdefault(customer_row[0], customer_row)
+
             # Guest checkouts arrive as "customer": null. order.get("customer", {})
             # would then return None (the key exists), so `or {}` normalizes both
             # "missing" and "null" to an empty dict and the sync never crashes.
@@ -147,8 +183,21 @@ def extract_and_load_orders(days_back=7):
             # own fact_refunds row dated on the refund day.
             refund_rows.extend(refund_records(order, merchant_id, tz_name))
 
-        # Upsert into PostgreSQL. The conflict target is the composite tenant
-        # key (merchant_id, order_id), matching the primary key.
+        # 1. Customers first: the orders below reference them through the
+        #    (merchant_id, customer_id) foreign key. Same transaction as the
+        #    orders and refunds, so a page commits all together or not at all.
+        #    On conflict, keep a known country if Shopify now sends none.
+        if customer_rows:
+            customer_upsert = """
+            INSERT INTO dim_customers (customer_id, merchant_id, created_at, country_code)
+            VALUES %s
+            ON CONFLICT (merchant_id, customer_id) DO UPDATE SET
+                country_code = COALESCE(EXCLUDED.country_code, dim_customers.country_code);
+            """
+            execute_values(cur, customer_upsert, list(customer_rows.values()))
+
+        # 2. Orders. The conflict target is the composite tenant key
+        #    (merchant_id, order_id), matching the primary key.
         upsert_query = """
         INSERT INTO fact_orders (
             order_id, merchant_id, customer_id, order_timestamp, order_date,
@@ -163,7 +212,7 @@ def extract_and_load_orders(days_back=7):
         """
         execute_values(cur, upsert_query, order_records)
 
-        # Refunds after their orders (the foreign key needs the order row).
+        # 3. Refunds after their orders (the foreign key needs the order row).
         # Same transaction, so a page's orders and refunds commit together.
         if refund_rows:
             refund_upsert = """

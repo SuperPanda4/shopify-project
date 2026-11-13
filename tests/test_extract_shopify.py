@@ -81,18 +81,22 @@ def _run_sync(orders, timezone=TEST_TIMEZONE, table="fact_orders"):
     """Run extract_and_load_orders against a mocked one-page Shopify response.
 
     Returns the record tuples passed to execute_values for `table`, i.e. the
-    rows that would be upserted into it ("fact_orders" or "fact_refunds").
+    rows that would be upserted into it ("dim_customers", "fact_orders" or
+    "fact_refunds"). table="_order" returns the tables in the order they
+    were written, to check FK ordering.
     """
     # One page of orders and no Link header, so pagination stops after it.
     response = mock.Mock(headers={})
     response.json.return_value = {"orders": orders}
 
-    captured = {"fact_orders": [], "fact_refunds": []}
+    captured = {"dim_customers": [], "fact_orders": [], "fact_refunds": [], "_order": []}
 
     def _capture(cur, query, rows):
         # Route each upsert's rows by the table named in its INSERT.
-        target = "fact_refunds" if "INSERT INTO fact_refunds" in query else "fact_orders"
+        target = next(t for t in ("dim_customers", "fact_refunds", "fact_orders")
+                      if f"INSERT INTO {t}" in query)
         captured[target].extend(rows)
+        captured["_order"].append(target)
 
     with mock.patch.object(shopify.requests, "get", return_value=response), \
          mock.patch.object(shopify, "get_db_connection", return_value=mock.MagicMock()), \
@@ -188,3 +192,36 @@ def test_refunds_become_fact_refunds_rows():
 def test_order_without_refunds_writes_no_refund_rows():
     """No refunds key (or an empty list) loads the order and no refund rows."""
     assert _run_sync([_order(31), _order(32, refunds=[])], table="fact_refunds") == []
+
+
+def test_customers_upserted_before_orders():
+    """Non-guest customers go into dim_customers BEFORE the orders that reference them.
+
+    fact_orders has a (merchant_id, customer_id) FK to dim_customers, so the
+    order matters: orders first would fail the FK and roll back the page.
+    """
+    page = [
+        _order(40, customer={"id": 777, "created_at": "2025-06-01T09:00:00-04:00",
+                             "default_address": {"country_code": "US"}}),
+        _order(41, customer=None),                       # guest: no customer row
+        _order(42, customer={"id": 777}),                # same customer again
+        _order(43, customer={"id": 888}),                # no created_at / address
+    ]
+    customers = _run_sync(page, table="dim_customers")
+
+    # One row per customer (deduplicated), guests skipped, tagged with the tenant.
+    assert [c[0] for c in customers] == [777, 888]
+    assert all(c[1] == TEST_MERCHANT_ID for c in customers)
+    # 777's first, detailed row wins; the sparser repeat on order 42 must not
+    # overwrite its created_at or country.
+    assert customers[0] == (777, TEST_MERCHANT_ID, "2025-06-01T09:00:00-04:00", "US")
+    # 888 has no created_at/address: falls back to the order's created_at
+    # (column is NOT NULL) and a NULL country.
+    assert customers[1] == (888, TEST_MERCHANT_ID, "2026-11-01T10:00:00Z", None)
+
+    assert _run_sync(page, table="_order") == ["dim_customers", "fact_orders"]
+
+
+def test_guest_only_page_writes_no_customers():
+    """A page of guest orders writes no dim_customers rows at all."""
+    assert _run_sync([_order(50, customer=None), _order(51)], table="_order") == ["fact_orders"]
