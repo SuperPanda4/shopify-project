@@ -178,6 +178,108 @@ Child-table keys are `(merchant_id, <id>)`, so a row can only reference data of
 its own merchant (see `docs/rules.md` §2). Sole exception: `fact_ad_spend_daily`
 keeps `spend_id`, which already embeds `merchant_id`.
 
+#### Entity relationship diagram
+
+Mirrors `sql/tables.sql`. Labels on the lines are the `ON DELETE` rule of each
+foreign key: `cascade` removes the child rows, `set null` keeps them and clears
+only the link (e.g. a redacted customer's orders stay, with `customer_id` NULL).
+Update this diagram whenever a table changes.
+
+```mermaid
+%%{init: {'theme': 'base', 'themeVariables': {'primaryColor': '#CECBF6', 'primaryTextColor': '#000000'}}}%%
+erDiagram
+  dim_merchants ||--o{ dim_customers : "cascade"
+  dim_merchants ||--o{ dim_products : "cascade"
+  dim_merchants ||--o{ fact_orders : "cascade"
+  dim_merchants ||--o{ fact_order_items : "cascade"
+  dim_merchants ||--o{ fact_refunds : "cascade"
+  dim_merchants ||--o{ fact_ad_spend_daily : "cascade"
+  dim_customers |o--o{ fact_orders : "set null"
+  fact_orders ||--o{ fact_order_items : "cascade"
+  fact_orders ||--o{ fact_refunds : "cascade"
+  dim_products |o--o{ fact_order_items : "set null"
+  dim_merchants {
+    bigint merchant_id PK
+    varchar store_name
+    varchar myshopify_domain UK
+    varchar currency "ISO 4217, required"
+    varchar timezone "IANA, required"
+    timestamptz created_at
+  }
+  dim_customers {
+    bigint merchant_id PK, FK
+    bigint customer_id PK
+    varchar email_hash
+    timestamptz created_at
+    varchar country_code
+  }
+  dim_products {
+    bigint merchant_id PK, FK
+    bigint variant_id PK
+    bigint product_id
+    varchar title
+    varchar sku
+    numeric retail_price
+    numeric cogs
+    timestamptz updated_at
+  }
+  fact_orders {
+    bigint merchant_id PK, FK
+    bigint order_id PK
+    bigint customer_id FK "nullable"
+    timestamptz order_timestamp
+    date order_date "shop-local"
+    varchar financial_status
+    numeric gross_sales
+    numeric discount_amount
+    numeric tax_amount
+    numeric shipping_collected
+    numeric shipping_cost
+    numeric cogs_total
+    numeric gateway_fee_est
+    boolean is_first_order
+  }
+  fact_order_items {
+    bigint merchant_id PK, FK
+    bigint line_item_id PK
+    bigint order_id FK
+    bigint variant_id FK "nullable"
+    int quantity
+    numeric unit_price
+    numeric unit_cogs
+    numeric line_discount
+    numeric line_total_net
+  }
+  fact_refunds {
+    bigint merchant_id PK, FK
+    bigint refund_id PK
+    bigint order_id FK
+    timestamptz refund_timestamp
+    date refund_date "shop-local"
+    numeric refund_amount
+    text note
+  }
+  fact_ad_spend_daily {
+    varchar spend_id PK
+    bigint merchant_id FK
+    date spend_date
+    varchar channel "default Meta"
+    varchar campaign_id
+    varchar campaign_name
+    numeric ad_spend
+    varchar currency "ad account, required"
+    int impressions
+    int clicks
+    int meta_reported_conv
+    numeric meta_reported_rev
+    timestamptz load_ts
+  }
+```
+
+Not shown: the views (`view_daily_summary`, `view_customer_metrics`), which
+have no foreign keys and only read these tables, and `schema_migrations`, the
+migration runner's own bookkeeping table.
+
 The full column-level glossary is in `docs/Database Object Glossary.xlsx`.
 
 ### One table for all ad platforms
