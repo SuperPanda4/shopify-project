@@ -167,8 +167,16 @@ TikTok ──┘   (tagged merchant_id)  └────────────
 | `view_daily_summary` | one row per merchant per day | Net sales (refunds counted on their own day), ad spend, contribution margin, MER, CAC. Always filter by `merchant_id`. |
 | `view_customer_metrics` | one row per customer | First/last order date, order count, net spend, refunds. Always filter by `merchant_id`. |
 
+> ⚠️ **Known gap: refunds on older orders are missing.** The Shopify sync only
+> fetches orders *created* in its window (30 days by default) and reads refunds
+> from them. A refund issued on an older order is not loaded, so `net_sales`,
+> `total_refunds` and `view_customer_metrics.total_spend` can be **too high**.
+> The fix (sync by `updated_at_min` and/or the `refunds/create` webhook) is in
+> `docs/todo.md`.
+
 Child-table keys are `(merchant_id, <id>)`, so a row can only reference data of
-its own merchant (see `docs/rules.md` §2).
+its own merchant (see `docs/rules.md` §2). Sole exception: `fact_ad_spend_daily`
+keeps `spend_id`, which already embeds `merchant_id`.
 
 The full column-level glossary is in `docs/Database Object Glossary.xlsx`.
 

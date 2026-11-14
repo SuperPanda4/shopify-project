@@ -14,6 +14,7 @@ These rules must be consulted before every action in this repository.
 * **Strict Isolation:** Every table (dimensions and facts) must maintain a foreign key reference to `dim_merchants(merchant_id)` with `ON DELETE CASCADE`.
   *Sole exception:* `schema_migrations` (migration-runner bookkeeping, no tenant data; see docs/database-sop.md §2).
 * **Composite Tenant Keys:** Every child table's primary key is `(merchant_id, <id>)`, and every foreign key between tenant tables includes `merchant_id`, e.g. `FOREIGN KEY (merchant_id, order_id) REFERENCES fact_orders (merchant_id, order_id)`. This lets the database reject a row of merchant A that points at merchant B's data. ETL `ON CONFLICT` targets use the same composite key. A nullable link that must survive its parent's deletion uses `ON DELETE SET NULL (<id column>)`, never plain `SET NULL` (which would also null `merchant_id`).
+  *Exception:* `fact_ad_spend_daily` keeps `spend_id` as its PK: it embeds `merchant_id` (`<merchant>_<channel>_<date>_<campaign>`) and no table references it.
 * **Tenant Scoping:** All analytical queries, API extractions, and dashboard views must be explicitly filtered or partitioned by `merchant_id` to prevent cross-tenant data leakage.
 
 ## 3. Data Model & Schema Standards

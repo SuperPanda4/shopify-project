@@ -166,3 +166,19 @@ After launch, each becomes its own `V` file.
 - [ ] **Rename columns.** Rename `meta_reported_conv` and `meta_reported_rev`
   to platform-neutral names using expand, then contract. See SOP §4b,
   example 3.
+
+---
+
+## 🏗 Infrastructure
+
+- [ ] **Investigate migrating from Neon to Supabase.** List the benefits and
+  disadvantages before deciding. Points to compare: price at our expected
+  data size; branching (Neon branches are our test DB and restore points);
+  connection pooling and direct connections (the migration runner needs a
+  direct host for its advisory lock, SOP §2); backups and point-in-time
+  restore; row-level security and auth (useful for the planned read API and
+  `app.merchant_id` isolation); built-in extras (auth, storage, edge
+  functions, a REST API over the views); region/latency; and lock-in.
+  **Hard requirement for any provider: PostgreSQL 15 or later.** The schema
+  uses `ON DELETE SET NULL (customer_id)` / `(variant_id)` (sql/tables.sql),
+  which older versions reject. Neon currently runs 18.
