@@ -22,18 +22,28 @@ What it covers:
 * Tenant tagging: the Meta test checks the full row, including merchant_id,
   and the Meta and Google spend_id values start with the merchant id. The
   Google and TikTok tests do not check merchant_id directly.
+* TikTok retries (tiktok_get), with requests.get and time.sleep mocked (no
+  network, no real waiting): 429 / 5xx / timeouts / TikTok rate-limit code
+  40100 are retried and then succeed; Retry-After is honored; a 400 or a
+  non-rate-limit TikTok code fails at once without retrying; giving up after
+  5 attempts raises an error naming the channel and merchant, with no sleep
+  after the last attempt.
 
 What it does not cover:
-* The fetch functions (the API calls themselves, including TikTok's
-  advertiser/info currency lookup) and the database load into
-  fact_ad_spend_daily.
+* The Meta / Google fetch functions (the API calls themselves) and the
+  database load into fact_ad_spend_daily.
 
 Run:  python -m pytest tests -v
 """
+import os
 import unittest
 from datetime import date
 from decimal import Decimal
+from unittest import mock
 
+import requests
+
+import etl.extract_tiktok as tiktok
 from etl.ad_spend import AdSpendRow, to_currency
 from etl.extract_google_ads import normalize_google_ads_rows
 from etl.extract_meta import normalize_meta_rows
@@ -111,6 +121,61 @@ class NormalizeTests(unittest.TestCase):
         self.assertEqual(windows[0], (date(2026, 1, 1), date(2026, 1, 30)))
         self.assertEqual(windows[-1][1], date(2026, 3, 1))
         self.assertTrue(all((end - start).days < 30 for start, end in windows))
+
+
+def _resp(status=200, body=None, headers=None):
+    """Fake requests.Response with just what tiktok_get reads."""
+    r = mock.Mock(status_code=status, ok=status < 400, headers=headers or {})
+    r.json.return_value = body if body is not None else {"code": 0, "data": {"ok": True}}
+    return r
+
+
+# Fake credentials so tiktok_get can build headers; never sent anywhere.
+@mock.patch.dict(os.environ, {"TIKTOK_ACCESS_TOKEN": "test-token", "TIKTOK_ADVERTISER_ID": "adv-1"})
+class TikTokRetryTests(unittest.TestCase):
+    def _call(self, responses):
+        """Run tiktok_get against a scripted sequence of responses/exceptions.
+
+        Returns (result or raised exception, number of GETs, list of sleeps).
+        """
+        with mock.patch.object(tiktok.requests, "get", side_effect=responses) as get, \
+             mock.patch.object(tiktok.time, "sleep") as sleep:
+            try:
+                result = tiktok.tiktok_get("https://example.test/x", {}, MERCHANT)
+            except Exception as exc:  # returned so each test can assert on it
+                result = exc
+        return result, get.call_count, [c.args[0] for c in sleep.call_args_list]
+
+    def test_temporary_errors_are_retried_then_succeed(self):
+        result, calls, sleeps = self._call([
+            _resp(429),
+            _resp(503),
+            requests.Timeout("slow"),
+            _resp(200, {"code": 40100, "message": "Too many requests"}),  # TikTok-style throttle
+            _resp(200),
+        ])
+        self.assertEqual(result, {"code": 0, "data": {"ok": True}})
+        self.assertEqual(calls, 5)
+        self.assertEqual(sleeps, [1, 2, 4, 8])  # exponential backoff
+
+    def test_retry_after_header_is_honored(self):
+        _, _, sleeps = self._call([_resp(429, headers={"Retry-After": "7"}), _resp(200)])
+        self.assertEqual(sleeps, [7])
+
+    def test_permanent_errors_fail_without_retry(self):
+        for bad in (_resp(400), _resp(200, {"code": 40001, "message": "bad param"})):
+            result, calls, sleeps = self._call([bad])
+            self.assertIsInstance(result, RuntimeError)
+            self.assertEqual((calls, sleeps), (1, []))
+
+    def test_gives_up_after_max_attempts_and_names_merchant(self):
+        result, calls, sleeps = self._call([_resp(502)] * tiktok.MAX_ATTEMPTS)
+        self.assertIsInstance(result, RuntimeError)
+        self.assertIn("merchant=1001", str(result))
+        self.assertIn("channel=TikTok", str(result))
+        self.assertNotIn("test-token", str(result))  # token never in messages
+        self.assertEqual(calls, tiktok.MAX_ATTEMPTS)
+        self.assertEqual(len(sleeps), tiktok.MAX_ATTEMPTS - 1)  # no sleep after the last try
 
 
 if __name__ == "__main__":

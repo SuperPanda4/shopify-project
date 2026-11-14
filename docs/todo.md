@@ -138,7 +138,9 @@ After launch, each becomes its own `V` file.
 - [ ] **Sync state and run log.** Add `sync_state` (a watermark per merchant
   and source) and `sync_runs` (status, row counts and errors per run).
 - [ ] **Connector interface.** Put a shared runner and retries behind one
-  interface for Shopify, Meta, Google and TikTok.
+  interface for Shopify, Meta, Google and TikTok. TikTok already has retries
+  (`tiktok_get` in `etl/extract_tiktok.py`: 429/5xx, timeouts, TikTok code
+  40100, `Retry-After`); generalize it for the other connectors.
 - [ ] **Raw events and webhooks.** Add a `raw_events` table and a Shopify
   webhook receiver for `orders/updated` and `refunds/create`.
 - [ ] **Database-enforced isolation.** Enable row-level security with
