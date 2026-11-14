@@ -1,11 +1,17 @@
-"""Shopify Admin API orders -> fact_orders.
+"""Shopify Admin API orders -> dim_customers, fact_orders, fact_refunds.
+
+Per page, in one transaction: the orders' customers, then the orders, then
+their refunds (each step's rows are referenced by the next step's FKs).
 
 Run:  python -m etl.extract_shopify
 """
 import os
+import psycopg2
 import requests
+from decimal import Decimal
 from psycopg2.extras import execute_values
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 # Shared helpers: DB connection from DATABASE_URL, tenant id from MERCHANT_ID.
 from etl.db import get_db_connection, get_merchant_id
@@ -19,6 +25,89 @@ HEADERS = {
     "Content-Type": "application/json"
 }
 
+
+def get_merchant_timezone(cur, merchant_id: int) -> str:
+    """The merchant's IANA timezone from dim_merchants (e.g. 'America/New_York').
+
+    Business dates (order_date, refund_date) are the merchant's LOCAL dates,
+    so they are derived from this timezone, never from whatever offset an API
+    happens to send. Raises if the merchant is missing: loading orders for an
+    unknown tenant would fail on the foreign key anyway.
+    """
+    cur.execute("SELECT timezone FROM dim_merchants WHERE merchant_id = %s", (merchant_id,))
+    row = cur.fetchone()
+    if not row or not row[0]:
+        raise ValueError(f"Merchant {merchant_id} not found in dim_merchants (or has no timezone).")
+    return row[0]
+
+
+def local_date(timestamp: str, tz_name: str) -> date:
+    """Convert an ISO-8601 timestamp to its calendar date in `tz_name`.
+
+    Example: "2026-01-31T23:30:00-05:00" is 2026-02-01 04:30 UTC.
+      - shop in America/New_York -> 2026-01-31 (the merchant's day)
+      - shop in Europe/Berlin    -> 2026-02-01
+    Slicing the string (timestamp[:10]) only gives the right answer when the
+    API happens to send shop-local offsets; this does not depend on that.
+    """
+    moment = datetime.fromisoformat(timestamp)  # Python 3.11+: accepts "Z" too
+    if moment.tzinfo is None:
+        # Without an offset the instant is ambiguous; refuse instead of guessing.
+        raise ValueError(f"Timestamp without UTC offset: {timestamp!r}")
+    return moment.astimezone(ZoneInfo(tz_name)).date()
+
+
+def refund_records(order: dict, merchant_id: int, tz_name: str) -> list:
+    """fact_refunds rows for one Shopify order payload (one row per refund).
+
+    refund_amount = merchandise value refunded: the sum of
+    refund_line_items[].subtotal (after discounts, excluding tax). That is the
+    figure net sales subtracts. Shipping refunds and order adjustments are not
+    included yet (docs/todo.md).
+    """
+    records = []
+    for refund in order.get("refunds") or []:
+        amount = sum(
+            (Decimal(str(item.get("subtotal") or "0")) for item in refund.get("refund_line_items") or []),
+            Decimal("0.00"),
+        )
+        records.append((
+            refund["id"],
+            merchant_id,
+            order["id"],
+            refund["created_at"],
+            # Dated when the money went back, in the shop's timezone, so a
+            # later refund never rewrites the order day's figures.
+            local_date(refund["created_at"], tz_name),
+            amount,
+            refund.get("note"),
+        ))
+    return records
+
+
+def customer_record(order: dict, merchant_id: int):
+    """dim_customers row for the customer embedded in an order, or None for a guest.
+
+    fact_orders has a foreign key (merchant_id, customer_id) -> dim_customers,
+    so every non-guest order's customer must exist BEFORE the order is
+    inserted. The order payload already carries the fields we need:
+      - created_at: when the customer was created (falls back to the order's
+        created_at if Shopify omits it, since the column is NOT NULL);
+      - default_address.country_code: may be missing -> NULL.
+    email_hash is not filled here (no email is read or stored by this ETL).
+    """
+    customer = order.get("customer") or {}
+    if not customer.get("id"):
+        return None
+    address = customer.get("default_address") or {}
+    return (
+        customer["id"],
+        merchant_id,
+        customer.get("created_at") or order["created_at"],
+        address.get("country_code"),
+    )
+
+
 def extract_and_load_orders(days_back=7):
     # Tenant this store belongs to. fact_orders.merchant_id is NOT NULL and
     # every row must carry it, or the insert fails / data loses its tenant.
@@ -28,84 +117,156 @@ def extract_and_load_orders(days_back=7):
     url = f"https://{SHOPIFY_DOMAIN}/admin/api/{API_VERSION}/orders.json?status=any&created_at_min={created_at_min}&limit=250"
 
     conn = get_db_connection()
-    cur = conn.cursor()
+    # Progress, reported on failure so a partial load is explicit: pages
+    # committed before the failing one stay in the database.
+    pages_committed = 0
+    orders_committed = 0
+    try:
+        with conn.cursor() as cur:
+            # Read once per run: every order of this store uses the same timezone.
+            tz_name = get_merchant_timezone(cur, merchant_id)
 
-    while url:
-        # timeout so a stalled Shopify call cannot hang the job forever
-        response = requests.get(url, headers=HEADERS, timeout=60)
-        response.raise_for_status()
-        data = response.json()
-        orders = data.get("orders", [])
+            while url:
+                # timeout so a stalled Shopify call cannot hang the job forever
+                response = requests.get(url, headers=HEADERS, timeout=60)
+                response.raise_for_status()
+                data = response.json()
+                orders = data.get("orders", [])
 
-        if not orders:
-            break
+                if not orders:
+                    break
 
-        order_records = []
-        for order in orders:
-            # Guest checkouts arrive as "customer": null. order.get("customer", {})
-            # would then return None (the key exists), so `or {}` normalizes both
-            # "missing" and "null" to an empty dict and the sync never crashes.
-            # A guest order loads with customer_id = NULL (allowed by fact_orders).
-            customer = order.get("customer") or {}
-            customer_id = customer.get("id")
-            order_date = order["created_at"][:10]
-            gross_sales = float(order.get("total_line_items_price", 0.00))
-            discount_amount = float(order.get("total_discounts", 0.00))
-            tax_amount = float(order.get("total_tax", 0.00))
-            shipping_collected = float(order.get("total_shipping_price_set", {}).get("shop_money", {}).get("amount", 0.00))
-            
-            # Simple payment gateway estimation (2.9% + 0.30 standard Stripe/Shopify Pay rate)
-            total_price = float(order.get("total_price", 0.00))
-            est_fee = round((total_price * 0.029) + 0.30, 2) if total_price > 0 else 0.00
-            
-            # Uses the null-safe `customer` dict above. A guest has no order
-            # history, so orders_count defaults to 1 and the order counts as first.
-            is_first_order = customer.get("orders_count", 1) == 1
+                order_records = []
+                refund_rows = []
+                # Keyed by customer id: one customer can place several orders on the
+                # same page, and a duplicate key inside one INSERT ... ON CONFLICT
+                # DO UPDATE fails ("cannot affect row a second time").
+                customer_rows = {}
+                for order in orders:
+                    customer_row = customer_record(order, merchant_id)
+                    if customer_row:
+                        # Keep the FIRST row seen: a later order of the same customer
+                        # may carry fewer details and must not overwrite them.
+                        customer_rows.setdefault(customer_row[0], customer_row)
 
-            order_records.append((
-                order["id"],
-                merchant_id,
-                customer_id,
-                order["created_at"],
-                order_date,
-                order["financial_status"],
-                gross_sales,
-                discount_amount,
-                0.00, # refund_amount updated via webhook or separate refund sync
-                tax_amount,
-                shipping_collected,
-                est_fee,
-                is_first_order
-            ))
+                    # Guest checkouts arrive as "customer": null. order.get("customer", {})
+                    # would then return None (the key exists), so `or {}` normalizes both
+                    # "missing" and "null" to an empty dict and the sync never crashes.
+                    # A guest order loads with customer_id = NULL (allowed by fact_orders).
+                    customer = order.get("customer") or {}
+                    customer_id = customer.get("id")
+                    # The merchant's local date, derived from the instant + the shop's
+                    # timezone (see local_date), not from the string's own offset.
+                    order_date = local_date(order["created_at"], tz_name)
+                    gross_sales = float(order.get("total_line_items_price", 0.00))
+                    discount_amount = float(order.get("total_discounts", 0.00))
+                    tax_amount = float(order.get("total_tax", 0.00))
+                    shipping_collected = float(order.get("total_shipping_price_set", {}).get("shop_money", {}).get("amount", 0.00))
 
-        # Upsert into PostgreSQL
-        upsert_query = """
-        INSERT INTO fact_orders (
-            order_id, merchant_id, customer_id, order_timestamp, order_date,
-            financial_status, gross_sales, discount_amount, refund_amount, 
-            tax_amount, shipping_collected, gateway_fee_est, is_first_order
-        ) VALUES %s
-        ON CONFLICT (order_id) DO UPDATE SET
-            financial_status = EXCLUDED.financial_status,
-            gross_sales = EXCLUDED.gross_sales,
-            discount_amount = EXCLUDED.discount_amount,
-            tax_amount = EXCLUDED.tax_amount;
-        """
-        execute_values(cur, upsert_query, order_records)
-        conn.commit()
+                    # Simple payment gateway estimation (2.9% + 0.30 standard Stripe/Shopify Pay rate)
+                    total_price = float(order.get("total_price", 0.00))
+                    est_fee = round((total_price * 0.029) + 0.30, 2) if total_price > 0 else 0.00
 
-        # Handle Shopify cursor pagination
-        link_header = response.headers.get("Link")
-        url = None
-        if link_header:
-            links = link_header.split(",")
-            for link in links:
-                if 'rel="next"' in link:
-                    url = link.split(";")[0].strip("<> ")
+                    # Uses the null-safe `customer` dict above. A guest has no order
+                    # history, so orders_count defaults to 1 and the order counts as first.
+                    is_first_order = customer.get("orders_count", 1) == 1
 
-    cur.close()
-    conn.close()
-    print(f"Shopify sync complete for the last {days_back} days.")
+                    order_records.append((
+                        order["id"],
+                        merchant_id,
+                        customer_id,
+                        order["created_at"],
+                        order_date,
+                        order["financial_status"],
+                        gross_sales,
+                        discount_amount,
+                        tax_amount,
+                        shipping_collected,
+                        est_fee,
+                        is_first_order
+                    ))
+                    # Refunds come embedded in the order payload; each becomes its
+                    # own fact_refunds row dated on the refund day.
+                    refund_rows.extend(refund_records(order, merchant_id, tz_name))
+
+                # 1. Customers first: the orders below reference them through the
+                #    (merchant_id, customer_id) foreign key. Same transaction as the
+                #    orders and refunds, so a page commits all together or not at all.
+                #    On conflict, keep a known country if Shopify now sends none.
+                if customer_rows:
+                    customer_upsert = """
+                    INSERT INTO dim_customers (customer_id, merchant_id, created_at, country_code)
+                    VALUES %s
+                    ON CONFLICT (merchant_id, customer_id) DO UPDATE SET
+                        country_code = COALESCE(EXCLUDED.country_code, dim_customers.country_code);
+                    """
+                    execute_values(cur, customer_upsert, list(customer_rows.values()))
+
+                # 2. Orders. The conflict target is the composite tenant key
+                #    (merchant_id, order_id), matching the primary key.
+                upsert_query = """
+                INSERT INTO fact_orders (
+                    order_id, merchant_id, customer_id, order_timestamp, order_date,
+                    financial_status, gross_sales, discount_amount,
+                    tax_amount, shipping_collected, gateway_fee_est, is_first_order
+                ) VALUES %s
+                ON CONFLICT (merchant_id, order_id) DO UPDATE SET
+                    financial_status = EXCLUDED.financial_status,
+                    gross_sales = EXCLUDED.gross_sales,
+                    discount_amount = EXCLUDED.discount_amount,
+                    tax_amount = EXCLUDED.tax_amount;
+                """
+                execute_values(cur, upsert_query, order_records)
+
+                # 3. Refunds after their orders (the foreign key needs the order row).
+                # Same transaction, so a page's orders and refunds commit together.
+                if refund_rows:
+                    refund_upsert = """
+                    INSERT INTO fact_refunds (
+                        refund_id, merchant_id, order_id, refund_timestamp, refund_date,
+                        refund_amount, note
+                    ) VALUES %s
+                    ON CONFLICT (merchant_id, refund_id) DO UPDATE SET
+                        refund_timestamp = EXCLUDED.refund_timestamp,
+                        refund_date = EXCLUDED.refund_date,
+                        refund_amount = EXCLUDED.refund_amount,
+                        note = EXCLUDED.note;
+                    """
+                    execute_values(cur, refund_upsert, refund_rows)
+                conn.commit()
+                pages_committed += 1
+                orders_committed += len(order_records)
+
+                # Handle Shopify cursor pagination
+                link_header = response.headers.get("Link")
+                url = None
+                if link_header:
+                    links = link_header.split(",")
+                    for link in links:
+                        if 'rel="next"' in link:
+                            url = link.split(";")[0].strip("<> ")
+    except Exception:
+        # Roll back the failing page (its customers, orders and refunds) so the
+        # connection is not left in an aborted transaction. Earlier pages are
+        # already committed and stay: every upsert is idempotent, so simply
+        # re-running the sync completes the load.
+        try:
+            conn.rollback()
+        except psycopg2.Error:
+            pass  # connection already broken; keep the original error below
+        print(
+            f"Shopify sync FAILED for merchant {merchant_id} after {pages_committed} "
+            f"committed page(s) ({orders_committed} orders). Those stay loaded; the "
+            f"failing page was rolled back. Re-running the sync is safe."
+        )
+        raise
+    finally:
+        conn.close()
+
+    print(
+        f"Shopify sync complete for merchant {merchant_id}: {pages_committed} page(s), "
+        f"{orders_committed} orders (last {days_back} days)."
+    )
 
 if __name__ == "__main__":
     extract_and_load_orders(days_back=30)

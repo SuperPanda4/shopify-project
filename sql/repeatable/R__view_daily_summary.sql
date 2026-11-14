@@ -10,21 +10,38 @@
 --   of sql/tables.sql means a change to the view never requires touching or
 --   redeploying the tables. See docs/database-sop.md.
 --
--- When to run: AFTER sql/tables.sql (the view reads fact_orders and
---   fact_ad_spend_daily, which must already exist). Safe to re-run any time.
+-- When to run: AFTER sql/tables.sql (the view reads fact_orders,
+--   fact_refunds, fact_ad_spend_daily and dim_merchants, which must already
+--   exist). Safe to re-run any time.
 --   Normally applied by scripts/migrate.py, which runs this whole file in ONE
 --   transaction (so there is no BEGIN/COMMIT here; the runner rejects them).
 --   Manual run: psql "$TEST_DATABASE_URL" -v ON_ERROR_STOP=1 --single-transaction -f <this file>
 --
 -- Schema dependencies:
+--   dim_merchants        (merchant_id, currency)
 --   fact_orders          (merchant_id, order_id, order_date, financial_status,
 --                         is_first_order, gross_sales, discount_amount,
---                         refund_amount, cogs_total, shipping_collected,
---                         shipping_cost, gateway_fee_est)
---   fact_ad_spend_daily  (merchant_id, spend_date, ad_spend, impressions, clicks)
+--                         cogs_total, shipping_collected, shipping_cost,
+--                         gateway_fee_est)
+--   fact_refunds         (merchant_id, order_id, refund_date, refund_amount)
+--   fact_ad_spend_daily  (merchant_id, spend_date, ad_spend, currency)
 --
--- Tenant safety: both CTEs group by merchant_id and the final join matches on
---   merchant_id + date, so one merchant's sales/spend never mix with another's.
+-- How refunds are dated:
+--   An order's sales count on its order_date. Each refund counts on its OWN
+--   refund_date. A March refund of a January order lowers March's net sales;
+--   January's figures never change after the fact.
+--
+-- How ad-spend currency is handled (no FX table yet, see docs/todo.md):
+--   Only spend billed in the SHOP's currency (dim_merchants.currency) goes
+--   into ad_spend, contribution margin, MER and CAC. Spend in any other
+--   currency cannot be subtracted from sales without conversion, so it is NOT
+--   mixed in; it is listed per currency in foreign_ad_spend instead, e.g.
+--   {"EUR": 120.50}. A non-NULL foreign_ad_spend means that day's ad_spend,
+--   MER and CAC leave out that spend.
+--
+-- Tenant safety: every CTE groups by merchant_id and every join matches on
+--   merchant_id + date (or merchant_id + order_id), so one merchant's sales,
+--   refunds or spend never mix with another's.
 --   Consumers MUST filter: WHERE merchant_id = %s.
 -- =============================================================================
 
@@ -47,102 +64,118 @@ DROP VIEW IF EXISTS view_daily_summary;
 
 CREATE VIEW view_daily_summary AS
     WITH
-    -- Shopify side: per merchant per day order counts and money totals.
-    -- Only orders that actually took money (paid / refunded variants) count.
-    daily_shopify AS (
+    -- Shopify orders: per merchant per ORDER day. Only orders that actually
+    -- took money (paid / refunded variants) count. Refunds are NOT subtracted
+    -- here; they are dated separately in daily_refunds.
+    daily_orders AS (
         SELECT
-        fact_orders.merchant_id,
-        fact_orders.order_date,
-        count(DISTINCT fact_orders.order_id) AS total_orders,
-        count(
-            DISTINCT CASE
-            WHEN fact_orders.is_first_order THEN fact_orders.order_id
-            ELSE NULL::bigint
-            END
-        ) AS new_customer_orders,
-        count(
-            DISTINCT CASE
-            WHEN NOT fact_orders.is_first_order THEN fact_orders.order_id
-            ELSE NULL::bigint
-            END
-        ) AS repeat_orders,
-        sum(
-            fact_orders.gross_sales - fact_orders.discount_amount - fact_orders.refund_amount
-        ) AS net_sales,
-        sum(fact_orders.cogs_total) AS total_cogs,
-        sum(
-            fact_orders.shipping_collected - fact_orders.shipping_cost
-        ) AS shipping_margin,
-        sum(fact_orders.gateway_fee_est) AS total_gateway_fees,
-        sum(fact_orders.refund_amount) AS total_refunds
-        FROM
-        fact_orders
-        WHERE
-        fact_orders.financial_status::text = ANY (
-            ARRAY[
-            'paid'::character varying,
-            'partially_refunded'::character varying,
-            'refunded'::character varying
-            ]::text[]
-        )
-        GROUP BY
-        fact_orders.merchant_id,
-        fact_orders.order_date
+            o.merchant_id,
+            o.order_date                                        AS report_date,
+            count(*)                                            AS total_orders,
+            count(*) FILTER (WHERE o.is_first_order)            AS new_customer_orders,
+            sum(o.gross_sales - o.discount_amount)              AS order_sales,
+            sum(o.cogs_total)                                   AS total_cogs,
+            sum(o.shipping_collected - o.shipping_cost)         AS shipping_margin,
+            sum(o.gateway_fee_est)                              AS total_gateway_fees
+        FROM fact_orders o
+        WHERE o.financial_status IN ('paid', 'partially_refunded', 'refunded')
+        GROUP BY o.merchant_id, o.order_date
     ),
-    -- Ad side: per merchant per day totals across ALL channels
-    -- (Meta, Google, TikTok, ... are rows of the same table).
+    -- Refunds: per merchant per REFUND day. Joined to the order (on tenant AND
+    -- order id) only to apply the same status filter as daily_orders, so a
+    -- refund is counted exactly when its order's sales are counted.
+    daily_refunds AS (
+        SELECT
+            r.merchant_id,
+            r.refund_date                                       AS report_date,
+            sum(r.refund_amount)                                AS total_refunds
+        FROM fact_refunds r
+        JOIN fact_orders o
+          ON o.merchant_id = r.merchant_id
+         AND o.order_id    = r.order_id
+        WHERE o.financial_status IN ('paid', 'partially_refunded', 'refunded')
+        GROUP BY r.merchant_id, r.refund_date
+    ),
+    -- Ad spend per merchant, day and currency, across ALL channels (Meta,
+    -- Google, TikTok, ... are rows of the same table), flagged by whether the
+    -- currency matches the shop's.
+    ads_by_currency AS (
+        SELECT
+            a.merchant_id,
+            a.spend_date,
+            a.currency,
+            (a.currency = m.currency)                           AS is_shop_currency,
+            sum(a.ad_spend)                                     AS spend
+        FROM fact_ad_spend_daily a
+        JOIN dim_merchants m ON m.merchant_id = a.merchant_id
+        GROUP BY a.merchant_id, a.spend_date, a.currency, m.currency
+    ),
     daily_ads AS (
         SELECT
-        fact_ad_spend_daily.merchant_id,
-        fact_ad_spend_daily.spend_date,
-        sum(fact_ad_spend_daily.ad_spend) AS total_ad_spend,
-        sum(fact_ad_spend_daily.impressions) AS total_impressions,
-        sum(fact_ad_spend_daily.clicks) AS total_clicks
-        FROM
-        fact_ad_spend_daily
-        GROUP BY
-        fact_ad_spend_daily.merchant_id,
-        fact_ad_spend_daily.spend_date
+            merchant_id,
+            spend_date                                          AS report_date,
+            -- Shop-currency spend: safe to net against sales.
+            sum(spend) FILTER (WHERE is_shop_currency)          AS total_ad_spend,
+            -- Other currencies: shown per currency, never summed together.
+            jsonb_object_agg(currency, spend) FILTER (WHERE NOT is_shop_currency)
+                                                                AS foreign_ad_spend
+        FROM ads_by_currency
+        GROUP BY merchant_id, spend_date
+    ),
+    -- Every (merchant, day) that has orders, refunds or ad spend. A day can
+    -- have any one of them without the others (e.g. only a refund).
+    report_days AS (
+        SELECT merchant_id, report_date FROM daily_orders
+        UNION
+        SELECT merchant_id, report_date FROM daily_refunds
+        UNION
+        SELECT merchant_id, report_date FROM daily_ads
     )
     SELECT
-    -- A day can have sales but no ads, or ads but no sales: take whichever exists.
-    COALESCE(s.order_date, a.spend_date) AS report_date,
-    COALESCE(s.total_orders, 0::bigint) AS total_orders,
-    COALESCE(s.new_customer_orders, 0::bigint) AS new_customers,
-    COALESCE(s.net_sales, 0.00) AS net_sales,
-    COALESCE(a.total_ad_spend, 0.00) AS ad_spend,
-    COALESCE(s.total_cogs, 0.00) AS total_cogs,
+    d.report_date,
+    COALESCE(o.total_orders, 0)                                 AS total_orders,
+    COALESCE(o.new_customer_orders, 0)                          AS new_customers,
+    -- Net sales = that day's (gross - discounts) minus that day's refunds.
+    COALESCE(o.order_sales, 0.00) - COALESCE(r.total_refunds, 0.00) AS net_sales,
+    COALESCE(a.total_ad_spend, 0.00)                            AS ad_spend,
+    COALESCE(o.total_cogs, 0.00)                                AS total_cogs,
     -- Contribution margin = net sales - COGS - ad spend + shipping margin - fees.
     round(
-        COALESCE(s.net_sales, 0.00) - COALESCE(s.total_cogs, 0.00) - COALESCE(a.total_ad_spend, 0.00) + COALESCE(s.shipping_margin, 0.00) - COALESCE(s.total_gateway_fees, 0.00),
+        COALESCE(o.order_sales, 0.00) - COALESCE(r.total_refunds, 0.00)
+        - COALESCE(o.total_cogs, 0.00)
+        - COALESCE(a.total_ad_spend, 0.00)
+        + COALESCE(o.shipping_margin, 0.00)
+        - COALESCE(o.total_gateway_fees, 0.00),
         2
-    ) AS contribution_margin,
-    -- Blended MER = net sales / ad spend (NULL when there was no spend).
+    )                                                           AS contribution_margin,
+    -- Blended MER = net sales / ad spend (NULL when there was no shop-currency spend).
     CASE
-        WHEN COALESCE(a.total_ad_spend, 0::numeric) > 0::numeric THEN round(
-        COALESCE(s.net_sales, 0::numeric) / a.total_ad_spend,
-        2
+        WHEN COALESCE(a.total_ad_spend, 0) > 0 THEN round(
+            (COALESCE(o.order_sales, 0.00) - COALESCE(r.total_refunds, 0.00)) / a.total_ad_spend,
+            2
         )
-        ELSE NULL::numeric
-    END AS blended_mer,
+    END                                                         AS blended_mer,
     -- Blended CAC = ad spend / new-customer orders (NULL when there were none).
     CASE
-        WHEN COALESCE(s.new_customer_orders, 0::bigint) > 0 THEN round(
-        COALESCE(a.total_ad_spend, 0::numeric) / s.new_customer_orders::numeric,
-        2
+        WHEN COALESCE(o.new_customer_orders, 0) > 0 THEN round(
+            COALESCE(a.total_ad_spend, 0.00) / o.new_customer_orders,
+            2
         )
-        ELSE NULL::numeric
-    END AS blended_cac,
-    -- Tenant key. Kept as the last column so the column order consumers
-    -- already rely on does not change.
-    COALESCE(s.merchant_id, a.merchant_id) AS merchant_id
-    FROM
-    daily_shopify s
-    -- Join on tenant AND date: a date-only join would pair merchant A's
-    -- sales with merchant B's ad spend.
-    FULL JOIN daily_ads a
-        ON s.merchant_id = a.merchant_id
-        AND s.order_date = a.spend_date
+    END                                                         AS blended_cac,
+    -- Tenant key. Kept in this position so the column order consumers
+    -- already rely on does not change; new columns are appended after it.
+    d.merchant_id,
+    -- Refunds issued on this day (any order date). Already included in net_sales.
+    COALESCE(r.total_refunds, 0.00)                             AS total_refunds,
+    -- Ad spend NOT in the shop's currency, per currency (NULL = none).
+    -- Excluded from ad_spend, contribution_margin, MER and CAC above.
+    a.foreign_ad_spend
+    FROM report_days d
+    -- Every join matches on tenant AND date: a date-only join would pair
+    -- merchant A's sales with merchant B's refunds or ad spend.
+    LEFT JOIN daily_orders  o ON o.merchant_id = d.merchant_id AND o.report_date = d.report_date
+    LEFT JOIN daily_refunds r ON r.merchant_id = d.merchant_id AND r.report_date = d.report_date
+    LEFT JOIN daily_ads     a ON a.merchant_id = d.merchant_id AND a.report_date = d.report_date
     ORDER BY
-    (COALESCE(s.merchant_id, a.merchant_id)),
-    (COALESCE(s.order_date, a.spend_date)) DESC;
+    d.merchant_id,
+    d.report_date DESC;

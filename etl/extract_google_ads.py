@@ -25,7 +25,7 @@ from typing import List
 
 import requests
 
-from etl.ad_spend import GOOGLE_ADS, AdSpendRow, to_count, to_date, to_money, upsert_ad_spend
+from etl.ad_spend import GOOGLE_ADS, AdSpendRow, to_count, to_currency, to_date, to_money, upsert_ad_spend
 from etl.db import get_db_connection, get_merchant_id
 
 API_BASE_URL = os.getenv("GOOGLE_ADS_API_BASE_URL", "https://googleads.googleapis.com").rstrip("/")
@@ -34,6 +34,7 @@ TOKEN_URL = os.getenv("GOOGLE_OAUTH_TOKEN_URL", "https://oauth2.googleapis.com/t
 GAQL = """
 SELECT
   segments.date,
+  customer.currency_code,
   campaign.id,
   campaign.name,
   metrics.cost_micros,
@@ -112,6 +113,8 @@ def normalize_google_ads_rows(results: List[dict], merchant_id: int) -> List[AdS
                 campaign_id=str(campaign["id"]),
                 campaign_name=campaign.get("name") or "Unknown Campaign",
                 ad_spend=to_money(cost_micros / 1_000_000),
+                # The ad account's billing currency (may differ from the shop's).
+                currency=to_currency(r.get("customer", {}).get("currencyCode")),
                 impressions=to_count(metrics.get("impressions")),
                 clicks=to_count(metrics.get("clicks")),
                 platform_conversions=to_count(metrics.get("conversions")),

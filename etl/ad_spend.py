@@ -6,6 +6,12 @@ Each connector (Meta, Google Ads, TikTok, ...) only has to translate its own
 JSON into an ``AdSpendRow``; validation, ID building and the upsert into
 ``fact_ad_spend_daily`` live here, so all channels land in the same shape.
 
+Currency: ``currency`` is the ad account's billing currency (ISO 4217), which
+can differ from the shop's. It is required: ``to_currency`` raises if a
+platform response lacks it, so a row is never silently labelled with a
+default such as 'USD'. view_daily_summary only nets spend against sales when
+this matches dim_merchants.currency.
+
 Column note: ``meta_reported_conv`` / ``meta_reported_rev`` predate the
 multi-channel design. They hold the platform-reported conversions and revenue
 for whatever channel the row belongs to.
@@ -31,6 +37,7 @@ class AdSpendRow:
     campaign_id: str
     campaign_name: str
     ad_spend: Decimal
+    currency: str  # ISO 4217 code of ad_spend (the ad account's currency)
     impressions: int = 0
     clicks: int = 0
     platform_conversions: int = 0
@@ -50,6 +57,18 @@ def to_money(value) -> Decimal:
     return Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
 
+def to_currency(value) -> str:
+    """Validate a platform's ISO 4217 currency code ('eur' -> 'EUR').
+
+    Raises instead of defaulting: a wrong currency would silently distort
+    MER / CAC, while a failed sync is noticed and fixed.
+    """
+    code = str(value or "").strip().upper()
+    if len(code) != 3 or not code.isalpha():
+        raise ValueError(f"Missing or invalid ad account currency: {value!r}")
+    return code
+
+
 def to_count(value) -> int:
     """Parse a count. Some platforms (Google) report fractional conversions."""
     if value in (None, ""):
@@ -67,11 +86,12 @@ def to_date(value) -> date:
 UPSERT_SQL = """
 INSERT INTO fact_ad_spend_daily (
     spend_id, merchant_id, spend_date, channel, campaign_id, campaign_name,
-    ad_spend, impressions, clicks, meta_reported_conv, meta_reported_rev
+    ad_spend, currency, impressions, clicks, meta_reported_conv, meta_reported_rev
 ) VALUES %s
 ON CONFLICT (spend_id) DO UPDATE SET
     campaign_name      = EXCLUDED.campaign_name,
     ad_spend           = EXCLUDED.ad_spend,
+    currency           = EXCLUDED.currency,
     impressions        = EXCLUDED.impressions,
     clicks             = EXCLUDED.clicks,
     meta_reported_conv = EXCLUDED.meta_reported_conv,
@@ -91,6 +111,7 @@ def upsert_ad_spend(conn, rows: Iterable[AdSpendRow]) -> int:
             r.campaign_id,
             r.campaign_name[:255],
             r.ad_spend,
+            r.currency,
             r.impressions,
             r.clicks,
             r.platform_conversions,
