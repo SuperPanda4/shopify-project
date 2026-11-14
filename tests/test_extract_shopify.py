@@ -225,3 +225,39 @@ def test_customers_upserted_before_orders():
 def test_guest_only_page_writes_no_customers():
     """A page of guest orders writes no dim_customers rows at all."""
     assert _run_sync([_order(50, customer=None), _order(51)], table="_order") == ["fact_orders"]
+
+
+def _run_with_conn(conn, orders, execute_side_effect=None):
+    """Like _run_sync, but on a caller-supplied mock connection, so the test
+    can inspect commit / rollback / close even when the sync raises."""
+    response = mock.Mock(headers={})
+    response.json.return_value = {"orders": orders}
+    with mock.patch.object(shopify.requests, "get", return_value=response), \
+         mock.patch.object(shopify, "get_db_connection", return_value=conn), \
+         mock.patch.object(shopify, "get_merchant_id", return_value=TEST_MERCHANT_ID), \
+         mock.patch.object(shopify, "get_merchant_timezone", return_value=TEST_TIMEZONE), \
+         mock.patch.object(shopify, "execute_values", side_effect=execute_side_effect):
+        shopify.extract_and_load_orders(days_back=1)
+
+
+def test_failure_rolls_back_closes_and_reraises(capsys):
+    """A failing page is rolled back, the connection closed, the error re-raised,
+    and the log says how many pages were already committed."""
+    conn = mock.MagicMock()
+    # Simulate the DB rejecting the page (e.g. a foreign-key violation).
+    with pytest.raises(RuntimeError, match="FK violation"):
+        _run_with_conn(conn, [_order(60)], execute_side_effect=RuntimeError("FK violation"))
+
+    conn.rollback.assert_called_once()
+    conn.commit.assert_not_called()
+    conn.close.assert_called_once()
+    assert "FAILED for merchant 42 after 0 committed page(s)" in capsys.readouterr().out
+
+
+def test_success_commits_and_closes_without_rollback(capsys):
+    conn = mock.MagicMock()
+    _run_with_conn(conn, [_order(70), _order(71)])
+    conn.commit.assert_called_once()
+    conn.rollback.assert_not_called()
+    conn.close.assert_called_once()
+    assert "1 page(s), 2 orders" in capsys.readouterr().out

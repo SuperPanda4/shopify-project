@@ -98,8 +98,16 @@ After launch, each becomes its own `V` file.
   Sync with `updated_at_min` instead of `created_at_min`: refunds now load
   into `fact_refunds` from each order's `refunds` array, but a refund on an
   order older than the sync window is only picked up once the sync uses
-  `updated_at_min`. Parse money with `Decimal`. Close connections in
-  `try/finally`. Retry on HTTP 429.
+  `updated_at_min`. Parse money with `Decimal`. Retry on HTTP 429.
+  (Connections are now closed in `try/finally`, with rollback on failure.)
+- [ ] **Shopify 60-day order limit.** Without the `read_all_orders` access
+  scope, Shopify's Orders API only returns orders *created* in the last 60
+  days, whatever filter is used (to be confirmed against Shopify's current
+  docs). Even with `updated_at_min`, a refund on an older order (e.g. 90 days)
+  would then never reach `fact_refunds`, so `net_sales` and
+  `view_customer_metrics.total_spend` stay overstated. Check which scopes the
+  app has. Fix: request `read_all_orders`, or receive refunds through the
+  `refunds/create` webhook (see "Raw events and webhooks").
 - [ ] **Tenant-first indexes** (agreed). Replace `idx_orders_date` and
   `idx_spend_date` with `(merchant_id, order_date)` and
   `(merchant_id, spend_date)`. Add `(merchant_id, order_id)` on
