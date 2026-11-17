@@ -169,6 +169,62 @@ After launch, each becomes its own `V` file.
 
 ---
 
+## 🔒 Privacy compliance (Shopify mandatory webhooks)
+
+- [ ] **Redact requests: receive, notify, delete.** Shopify sends
+  `shop/redact` about 48 hours after a merchant uninstalls the app, and
+  `customers/redact` when a customer asks to be forgotten. Both are legally
+  required deletions with a deadline (30 days at the time of writing;
+  confirm against Shopify's current docs).
+  - **Receive:** the webhook receiver (see "Raw events and webhooks")
+    verifies the HMAC signature and records the request with its received
+    time and deadline.
+  - **Notify:** send an alert (email or Slack) on every redact request, plus
+    a reminder if one is still open a few days before its deadline, so no
+    deletion is missed.
+  - **Delete:** `shop/redact` → `DELETE FROM dim_merchants WHERE merchant_id
+    = ...` (the cascade removes all child rows). `customers/redact` → delete
+    the `dim_customers` row; orders stay, with `customer_id` set to NULL
+    (`ON DELETE SET NULL (customer_id)`). Start with a person running the
+    delete after the alert (rules.md §1: destructive SQL needs explicit
+    confirmation); automate it once the flow is trusted.
+  - **Flaw to avoid:** if the request log has the usual
+    `merchant_id ... ON DELETE CASCADE`, deleting the merchant also deletes
+    the record that the deletion happened. The log needs `merchant_id`
+    **without** a foreign key, and only non-personal fields (ids, request
+    type, timestamps). That is a second exception to rules.md §2, so record
+    it there before adding the table.
+- [ ] **Uninstall without deleting.** On `app/uninstalled`, mark the merchant
+  inactive (e.g. `dim_merchants.status` + `uninstalled_at`) and stop its
+  syncs; only `shop/redact` deletes. A reinstall before then reactivates the
+  same `merchant_id` with its history intact.
+
+---
+
+## 📊 Reporting: refunds across months and monthly statistics
+
+- [ ] **Refund cohort view.** `view_daily_summary` counts a refund on the day
+  it happened (an order on 28.11 refunded on 04.12 reduces December), which
+  matches Shopify's own reports and keeps closed months stable. Add a second
+  `R__` view grouped by the **order's** date (join `fact_refunds` to
+  `fact_orders`, group by `fact_orders.order_date`) to answer "what share of
+  November's orders were refunded". Label it "as of today" on the dashboard:
+  its past months keep changing as late refunds arrive.
+- [ ] **Monthly statistics: three aggregation rules.** Monthly figures are
+  built from the daily, shop-local data with `date_trunc('month', ...)`:
+  1. **Sums roll up.** Net sales, ad spend, orders and refunds can be summed
+     from days to months.
+  2. **Ratios do not roll up.** MER, CAC and margin % must be recomputed
+     from the monthly sums (e.g. `sum(net_sales) / NULLIF(sum(ad_spend), 0)`),
+     never averaged from daily values.
+  3. **Distinct counts do not roll up.** Unique customers per month must be
+     counted from `fact_orders` for the whole month; summing daily counts
+     double-counts a customer who ordered on two days.
+  Once data volumes justify it, serve months from a materialized view (see
+  "Rollups").
+
+---
+
 ## 🏗 Infrastructure
 
 - [ ] **Investigate migrating from Neon to Supabase.** List the benefits and
