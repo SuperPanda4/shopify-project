@@ -6,6 +6,7 @@ their refunds (each step's rows are referenced by the next step's FKs).
 Run:  python -m etl.extract_shopify
 """
 import os
+import time
 import psycopg2
 import requests
 from decimal import ROUND_HALF_UP, Decimal
@@ -41,6 +42,68 @@ def to_money(value) -> Decimal:
     if value in (None, ""):
         return Decimal("0.00")
     return Decimal(str(value))
+
+
+# --- Retries ---------------------------------------------------------------
+# Shopify's REST API allows about 2 requests per second per store and answers
+# "429 Too Many Requests" when a run goes faster, with a Retry-After header
+# saying how many seconds to wait (e.g. "2.0"). 5xx means a temporary problem
+# on Shopify's side. Both are worth waiting for; anything else (401 bad token,
+# 404 wrong URL) will not fix itself, so it fails at once.
+MAX_ATTEMPTS = 5
+RETRY_HTTP_STATUSES = {429, 500, 502, 503, 504}
+MAX_RETRY_WAIT_SECONDS = 60   # never trust a huge Retry-After blindly
+
+
+def _retry_wait(attempt: int, response=None) -> float:
+    """Seconds to wait before the next try.
+
+    Uses Shopify's Retry-After when it is a number (Shopify sends e.g. "2.0",
+    so float, not isdigit), capped at MAX_RETRY_WAIT_SECONDS. Otherwise waits
+    1, 2, 4, 8 s for attempts 0..3 (each failure doubles the wait).
+    """
+    retry_after = response.headers.get("Retry-After") if response is not None else None
+    try:
+        return min(float(retry_after), MAX_RETRY_WAIT_SECONDS)
+    except (TypeError, ValueError):
+        return float(2 ** attempt)
+
+
+def shopify_get(url: str, merchant_id: int):
+    """GET one page of the Shopify Admin API, retrying temporary failures.
+
+    The order of steps matters:
+      1. send the request;
+      2. on 429 / 5xx / connection error / timeout: wait and try again, up to
+         MAX_ATTEMPTS in total;
+      3. only then call raise_for_status(). If it were called first, the very
+         first 429 would stop the run and the retry would never happen.
+    After the last attempt the error is raised, the current page is rolled
+    back by the caller, and pages committed before it stay loaded.
+    The access token travels in HEADERS and is never printed.
+    """
+    for attempt in range(MAX_ATTEMPTS):
+        last_attempt = attempt == MAX_ATTEMPTS - 1
+        response = None
+        try:
+            response = requests.get(url, headers=HEADERS, timeout=60)
+        except (requests.ConnectionError, requests.Timeout) as exc:
+            if last_attempt:
+                raise
+            problem = type(exc).__name__
+        else:
+            if response.status_code not in RETRY_HTTP_STATUSES or last_attempt:
+                # Success, a non-temporary error, or retries used up:
+                # raise_for_status() passes a 2xx and raises everything else.
+                response.raise_for_status()
+                return response
+            problem = f"HTTP {response.status_code}"
+
+        wait = _retry_wait(attempt, response)
+        print(f"[shopify] {problem} for merchant {merchant_id}, retrying in {wait:.0f}s "
+              f"(attempt {attempt + 2}/{MAX_ATTEMPTS})")
+        time.sleep(wait)
+    raise AssertionError("unreachable")  # every path above returns or raises
 
 
 def get_merchant_timezone(cur, merchant_id: int) -> str:
@@ -151,8 +214,8 @@ def extract_and_load_orders(days_back=7):
 
             while url:
                 # timeout so a stalled Shopify call cannot hang the job forever
-                response = requests.get(url, headers=HEADERS, timeout=60)
-                response.raise_for_status()
+                # Retries 429 / 5xx / network errors; raises if they persist.
+                response = shopify_get(url, merchant_id)
                 data = response.json()
                 orders = data.get("orders", [])
 

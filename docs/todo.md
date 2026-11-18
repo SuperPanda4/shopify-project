@@ -105,7 +105,8 @@ After launch, each becomes its own `V` file.
     blended CAC would drop. The first-load value stays. Proper fix: derive it
     from our own data (an order is first if it is the customer's earliest
     order in `fact_orders`), which also fixes backfills of old orders.
-  - [ ] Parse money with `Decimal`. Retry on HTTP 429.
+  - [x] Money is parsed with `Decimal`, and requests retry on HTTP 429 / 5xx
+    and network errors (`shopify_get`, honoring `Retry-After`).
   (Connections are now closed in `try/finally`, with rollback on failure.)
 - [ ] **Shopify 60-day order limit.** Without the `read_all_orders` access
   scope, Shopify's Orders API only returns orders *created* in the last 60

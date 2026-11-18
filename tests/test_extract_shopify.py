@@ -304,6 +304,66 @@ def test_order_upsert_overwrites_changeable_columns_only():
     assert "order_date" not in update_part
 
 
+# --- Retries (shopify_get) -------------------------------------------------
+def _http(status, retry_after=None):
+    """A fake HTTP response: raise_for_status() raises for 4xx/5xx, like requests."""
+    response = mock.Mock(status_code=status,
+                         headers={"Retry-After": retry_after} if retry_after else {})
+    if status >= 400:
+        response.raise_for_status.side_effect = shopify.requests.HTTPError(f"HTTP {status}")
+    return response
+
+
+def _shopify_get(responses):
+    """Call shopify_get with requests.get returning `responses` in turn; sleep is
+    mocked, so the test does not actually wait. Returns (result, get, sleep)."""
+    with mock.patch.object(shopify.requests, "get", side_effect=responses) as get, \
+         mock.patch.object(shopify.time, "sleep") as sleep:
+        result = shopify.shopify_get("https://example/orders.json", TEST_MERCHANT_ID)
+    return result, get, sleep
+
+
+def test_429_waits_retry_after_then_succeeds():
+    """A 429 with Retry-After: 2.0 waits 2 seconds, then the retry succeeds."""
+    ok = _http(200)
+    result, get, sleep = _shopify_get([_http(429, retry_after="2.0"), ok])
+    assert result is ok
+    assert get.call_count == 2
+    sleep.assert_called_once_with(2.0)
+
+
+def test_5xx_and_network_errors_use_growing_waits():
+    """No Retry-After: waits 1, 2, 4 s; a timeout counts as a temporary failure too."""
+    ok = _http(200)
+    result, get, sleep = _shopify_get(
+        [_http(503), shopify.requests.Timeout("slow"), _http(500), ok])
+    assert result is ok
+    assert [c.args[0] for c in sleep.call_args_list] == [1.0, 2.0, 4.0]
+
+
+def test_gives_up_after_max_attempts():
+    """Five 429s in a row: the error is raised (the run stops; pages before stay)."""
+    with pytest.raises(shopify.requests.HTTPError):
+        _shopify_get([_http(429)] * shopify.MAX_ATTEMPTS)
+
+
+def test_huge_retry_after_is_capped():
+    """A Retry-After of an hour is capped, so one response cannot stall the job."""
+    _, _, sleep = _shopify_get([_http(429, retry_after="3600"), _http(200)])
+    sleep.assert_called_once_with(shopify.MAX_RETRY_WAIT_SECONDS)
+
+
+@pytest.mark.parametrize("status", [401, 404])
+def test_permanent_errors_are_not_retried(status):
+    """A bad token (401) or wrong URL (404) will not fix itself: fail at once."""
+    with mock.patch.object(shopify.requests, "get", return_value=_http(status)) as get, \
+         mock.patch.object(shopify.time, "sleep") as sleep:
+        with pytest.raises(shopify.requests.HTTPError):
+            shopify.shopify_get("https://example/orders.json", TEST_MERCHANT_ID)
+    assert get.call_count == 1
+    sleep.assert_not_called()
+
+
 def _run_with_conn(conn, orders, execute_side_effect=None):
     """Like _run_sync, but on a caller-supplied mock connection, so the test
     can inspect commit / rollback / close even when the sync raises."""
