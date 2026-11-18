@@ -297,11 +297,38 @@ def test_order_upsert_overwrites_changeable_columns_only():
 
     order_query = next(q for q in queries if "INSERT INTO fact_orders" in q)
     update_part = order_query.split("DO UPDATE SET")[1]
-    for column in ("customer_id", "financial_status", "gross_sales", "discount_amount",
+    for column in ("financial_status", "gross_sales", "discount_amount",
                    "tax_amount", "shipping_collected", "gateway_fee_est"):
         assert f"{column} = EXCLUDED.{column}" in update_part
     assert "is_first_order" not in update_part
     assert "order_date" not in update_part
+
+
+def test_empty_customer_on_our_order_is_never_filled_back_in():
+    """customer_id is refreshed from Shopify EXCEPT when our row has none.
+
+    NULL in fact_orders means guest checkout or a customer we deleted
+    (ON DELETE SET NULL). A re-fetched order must not write the id back, or a
+    deletion would be undone. Checked on the SQL text: the tests have no
+    database, so the CASE's behaviour itself was verified once on the test DB.
+    """
+    queries = []
+    with mock.patch.object(shopify.requests, "get",
+                           return_value=mock.Mock(status_code=200, headers={},
+                                                  json=lambda: {"orders": [_order(81)]})), \
+         mock.patch.object(shopify, "get_db_connection", return_value=mock.MagicMock()), \
+         mock.patch.object(shopify, "get_merchant_id", return_value=TEST_MERCHANT_ID), \
+         mock.patch.object(shopify, "get_merchant_timezone", return_value=TEST_TIMEZONE), \
+         mock.patch.object(shopify, "execute_values",
+                           side_effect=lambda cur, q, rows: queries.append(q)):
+        shopify.extract_and_load_orders(days_back=1)
+
+    order_query = next(q for q in queries if "INSERT INTO fact_orders" in q)
+    update_part = " ".join(order_query.split("DO UPDATE SET")[1].split())
+    assert ("customer_id = CASE WHEN fact_orders.customer_id IS NULL THEN NULL "
+            "ELSE EXCLUDED.customer_id END") in update_part
+    # No plain overwrite anywhere else in the update list.
+    assert "customer_id = EXCLUDED.customer_id" not in update_part
 
 
 # --- Retries (shopify_get) -------------------------------------------------

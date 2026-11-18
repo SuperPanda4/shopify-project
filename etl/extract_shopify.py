@@ -304,11 +304,22 @@ def extract_and_load_orders(days_back=7):
                 # that can change after the order was placed:
                 #   financial_status      paid -> partially_refunded -> refunded
                 #   gross/discount/tax    order edits
-                #   customer_id           a different customer attached. CAUTION: a
-                #                         customer we erased after customers/redact
-                #                         must not be re-linked here. What Shopify
-                #                         sends for a redacted customer is unverified;
-                #                         see docs/todo.md "Redact requests".
+                #   customer_id           moved to another customer, or removed.
+                #                         RULE: once OUR row has no customer
+                #                         (customer_id NULL), it stays NULL. NULL
+                #                         in our table means "guest" or "customer
+                #                         deleted here" (ON DELETE SET NULL,
+                #                         customers/redact), and we cannot tell the
+                #                         two apart, so Shopify must never fill it
+                #                         back in: that would silently undo a
+                #                         deletion (sql/tables.sql, README).
+                #                         Accepted cost: a guest order that later
+                #                         gets a customer attached in Shopify stays
+                #                         a guest order here. A permanent rule,
+                #                         independent of the do-not-restore list
+                #                         (docs/todo.md "Redact requests"), which
+                #                         also stops the dim_customers row and
+                #                         freshly inserted orders coming back.
                 #   shipping_collected    shipping edited
                 #   gateway_fee_est       estimated from total_price, which can change
                 # NOT updated on purpose: order_timestamp / order_date (fixed once
@@ -322,7 +333,10 @@ def extract_and_load_orders(days_back=7):
                     tax_amount, shipping_collected, gateway_fee_est, is_first_order
                 ) VALUES %s
                 ON CONFLICT (merchant_id, order_id) DO UPDATE SET
-                    customer_id = EXCLUDED.customer_id,
+                    customer_id = CASE
+                        WHEN fact_orders.customer_id IS NULL THEN NULL
+                        ELSE EXCLUDED.customer_id
+                    END,
                     financial_status = EXCLUDED.financial_status,
                     gross_sales = EXCLUDED.gross_sales,
                     discount_amount = EXCLUDED.discount_amount,

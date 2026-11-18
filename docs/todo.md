@@ -273,6 +273,11 @@ After launch, each becomes its own `V` file.
     For every incoming order whose customer id is on the list: set
     `customer_id = None` (treat it as a guest checkout) and do not write a
     `dim_customers` row. Add a test with a redacted id in the payload.
+    Already in place (permanent rule, not a stopgap): the orders upsert never
+    fills an empty `customer_id` back in, so an order unlinked by a deletion
+    stays unlinked when re-fetched. The list is still needed for what that
+    rule cannot see: the `dim_customers` row being re-created, and orders
+    inserted fresh (e.g. after a data refresh), where there is no old row.
 - [ ] **Uninstall without deleting.** On `app/uninstalled`, mark the merchant
   inactive (e.g. `dim_merchants.status` + `uninstalled_at`) and stop its
   syncs; only `shop/redact` deletes. A reinstall before then reactivates the
