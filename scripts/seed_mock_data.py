@@ -160,7 +160,6 @@ def seed(conn):
                 shipping_cost,
                 cogs_total,
                 gateway_fee,
-                True
             ))
 
             # Refunds are their own rows, dated when the money went back
@@ -197,7 +196,7 @@ def seed(conn):
             INSERT INTO fact_orders (
                 order_id, merchant_id, customer_id, order_timestamp, order_date, financial_status,
                 gross_sales, discount_amount, tax_amount, shipping_collected,
-                shipping_cost, cogs_total, gateway_fee_est, is_first_order
+                shipping_cost, cogs_total, gateway_fee_est
             )
             VALUES %s
             ON CONFLICT (merchant_id, order_id) DO UPDATE SET

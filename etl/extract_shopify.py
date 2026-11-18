@@ -262,9 +262,10 @@ def extract_and_load_orders(days_back=7):
                         if total_price > 0 else Decimal("0.00")
                     )
 
-                    # Uses the null-safe `customer` dict above. A guest has no order
-                    # history, so orders_count defaults to 1 and the order counts as first.
-                    is_first_order = customer.get("orders_count", 1) == 1
+                    # No "first order" flag here: Shopify's orders_count is the
+                    # customer's count TODAY, so it is wrong for any order loaded
+                    # after the customer ordered again. view_daily_summary works it
+                    # out from fact_orders (each customer's earliest order).
 
                     order_records.append((
                         order["id"],
@@ -278,7 +279,6 @@ def extract_and_load_orders(days_back=7):
                         tax_amount,
                         shipping_collected,
                         est_fee,
-                        is_first_order
                     ))
                     # Refunds come embedded in the order payload; each becomes its
                     # own fact_refunds row dated on the refund day.
@@ -334,14 +334,12 @@ def extract_and_load_orders(days_back=7):
                 #   shipping_collected    shipping edited
                 #   gateway_fee_est       estimated from total_price, which can change
                 # NOT updated on purpose: order_timestamp / order_date (fixed once
-                # placed) and is_first_order. Shopify's orders_count is the
-                # customer's count TODAY, so re-reading it would flip a customer's
-                # first order to "repeat" as soon as they place a second one.
+                # placed).
                 upsert_query = """
                 INSERT INTO fact_orders (
                     order_id, merchant_id, customer_id, order_timestamp, order_date,
                     financial_status, gross_sales, discount_amount,
-                    tax_amount, shipping_collected, gateway_fee_est, is_first_order
+                    tax_amount, shipping_collected, gateway_fee_est
                 ) VALUES %s
                 ON CONFLICT (merchant_id, order_id) DO UPDATE SET
                     customer_id = CASE

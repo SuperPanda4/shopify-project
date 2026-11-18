@@ -164,7 +164,7 @@ TikTok ──┘   (tagged merchant_id)  └────────────
 | `fact_order_items` | one row per line item | Basket and product analysis. |
 | `fact_refunds` | one row per refund | Refund amount, dated on the shop-local refund day. |
 | `fact_ad_spend_daily` | merchant × channel × campaign × day | Holds every ad platform, told apart by `channel`. |
-| `view_daily_summary` | one row per merchant per day | Net sales (refunds counted on their own day), ad spend, contribution margin, MER, CAC. Always filter by `merchant_id`. |
+| `view_daily_summary` | one row per merchant per day | Net sales (refunds counted on their own day), ad spend, contribution margin, MER, CAC. `new_customers` counts each known customer's earliest order and **excludes guest checkouts**, which are shown in `guest_orders`. Always filter by `merchant_id`. |
 | `view_customer_metrics` | one row per customer | First/last order date, order count, net spend, refunds. Always filter by `merchant_id`. |
 
 > ⚠️ **Known gap: refunds on older orders are missing.** The Shopify sync only
@@ -237,7 +237,6 @@ erDiagram
     numeric shipping_cost
     numeric cogs_total
     numeric gateway_fee_est
-    boolean is_first_order
   }
   fact_order_items {
     bigint merchant_id PK, FK

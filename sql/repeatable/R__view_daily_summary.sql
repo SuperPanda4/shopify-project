@@ -19,10 +19,10 @@
 --
 -- Schema dependencies:
 --   dim_merchants        (merchant_id, currency)
---   fact_orders          (merchant_id, order_id, order_date, financial_status,
---                         is_first_order, gross_sales, discount_amount,
---                         cogs_total, shipping_collected, shipping_cost,
---                         gateway_fee_est)
+--   fact_orders          (merchant_id, order_id, customer_id, order_timestamp,
+--                         order_date, financial_status, gross_sales,
+--                         discount_amount, cogs_total, shipping_collected,
+--                         shipping_cost, gateway_fee_est)
 --   fact_refunds         (merchant_id, order_id, refund_date, refund_amount)
 --   fact_ad_spend_daily  (merchant_id, spend_date, ad_spend, currency)
 --
@@ -30,6 +30,23 @@
 --   An order's sales count on its order_date. Each refund counts on its OWN
 --   refund_date. A March refund of a January order lowers March's net sales;
 --   January's figures never change after the fact.
+--
+-- How new customers are counted (new_customers, the CAC denominator):
+--   An order is a "new customer" order when it is that customer's EARLIEST
+--   order in fact_orders (by order_timestamp, then order_id), among orders
+--   that took money. It is worked out here from our own data on every read,
+--   never stored and never taken from Shopify's orders_count (that is the
+--   customer's count TODAY, so it changes after the fact).
+--   Guest checkouts (customer_id NULL: no customer account, or a customer we
+--   deleted) are NOT counted as new customers: without an id we cannot tell
+--   whether the same person bought before, and counting every guest order as
+--   "new" would inflate the number and flatter CAC. They are reported
+--   separately in guest_orders, so a report can say "new customers exclude
+--   guest checkouts (N guest orders)".
+--   Limitation: "earliest" means earliest order we HAVE. A returning customer
+--   whose real first order predates our loaded history counts as new once.
+--   Loading the full order history for a merchant (docs/todo.md, first load
+--   and read_all_orders) makes this exact; the logic does not change.
 --
 -- How ad-spend currency is handled (no FX table yet, see docs/todo.md):
 --   Only spend billed in the SHOP's currency (dim_merchants.currency) goes
@@ -64,6 +81,18 @@ DROP VIEW IF EXISTS view_daily_summary;
 
 CREATE VIEW view_daily_summary AS
     WITH
+    -- Each known customer's first order: one row per (merchant, customer),
+    -- the earliest by time (order_id breaks a tie). Same order set as
+    -- daily_orders. Guests (customer_id NULL) have no row here.
+    first_orders AS (
+        SELECT DISTINCT ON (o.merchant_id, o.customer_id)
+            o.merchant_id,
+            o.order_id
+        FROM fact_orders o
+        WHERE o.customer_id IS NOT NULL
+          AND o.financial_status IN ('paid', 'partially_refunded', 'refunded')
+        ORDER BY o.merchant_id, o.customer_id, o.order_timestamp, o.order_id
+    ),
     -- Shopify orders: per merchant per ORDER day. Only orders that actually
     -- took money (paid / refunded variants) count. Refunds are NOT subtracted
     -- here; they are dated separately in daily_refunds.
@@ -72,12 +101,18 @@ CREATE VIEW view_daily_summary AS
             o.merchant_id,
             o.order_date                                        AS report_date,
             count(*)                                            AS total_orders,
-            count(*) FILTER (WHERE o.is_first_order)            AS new_customer_orders,
+            -- Orders that are their customer's first (guests excluded).
+            count(f.order_id)                                   AS new_customer_orders,
+            count(*) FILTER (WHERE o.customer_id IS NULL)       AS guest_orders,
             sum(o.gross_sales - o.discount_amount)              AS order_sales,
             sum(o.cogs_total)                                   AS total_cogs,
             sum(o.shipping_collected - o.shipping_cost)         AS shipping_margin,
             sum(o.gateway_fee_est)                              AS total_gateway_fees
         FROM fact_orders o
+        -- Tenant AND order id: a first order of merchant A never matches B.
+        LEFT JOIN first_orders f
+               ON f.merchant_id = o.merchant_id
+              AND f.order_id    = o.order_id
         WHERE o.financial_status IN ('paid', 'partially_refunded', 'refunded')
         GROUP BY o.merchant_id, o.order_date
     ),
@@ -155,7 +190,8 @@ CREATE VIEW view_daily_summary AS
             2
         )
     END                                                         AS blended_mer,
-    -- Blended CAC = ad spend / new-customer orders (NULL when there were none).
+    -- Blended CAC = ad spend / new customers (NULL when there were none).
+    -- New customers exclude guest checkouts (see guest_orders).
     CASE
         WHEN COALESCE(o.new_customer_orders, 0) > 0 THEN round(
             COALESCE(a.total_ad_spend, 0.00) / o.new_customer_orders,
@@ -169,7 +205,11 @@ CREATE VIEW view_daily_summary AS
     COALESCE(r.total_refunds, 0.00)                             AS total_refunds,
     -- Ad spend NOT in the shop's currency, per currency (NULL = none).
     -- Excluded from ad_spend, contribution_margin, MER and CAC above.
-    a.foreign_ad_spend
+    a.foreign_ad_spend,
+    -- Orders without a customer id (guest checkout, or customer deleted).
+    -- Included in total_orders and sales, NOT in new_customers / CAC.
+    -- Show it next to new_customers so the exclusion is visible in reports.
+    COALESCE(o.guest_orders, 0)                                 AS guest_orders
     FROM report_days d
     -- Every join matches on tenant AND date: a date-only join would pair
     -- merchant A's sales with merchant B's refunds or ad spend.
