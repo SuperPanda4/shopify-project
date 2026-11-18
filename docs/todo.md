@@ -165,7 +165,7 @@ After launch, each becomes its own `V` file.
     only the number so `order_id`, `customer_id` and `refund_id` keep their
     current values and keys.
   - Keep the existing tests' behaviour (guests, local dates, refunds, Decimal
-    money, sticky customer rules) and swap the mocked payloads to GraphQL.
+    money, which columns the upsert refreshes) and swap the mocked payloads to GraphQL.
   - Do it together with the development-store test above, so the two
     versions can be compared on the same orders.
   - Tip: Shopify's Dev MCP server (docs search and GraphQL query validation
