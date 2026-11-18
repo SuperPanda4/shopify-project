@@ -288,6 +288,17 @@ def extract_and_load_orders(days_back=7):
                 #    (merchant_id, customer_id) foreign key. Same transaction as the
                 #    orders and refunds, so a page commits all together or not at all.
                 #    On conflict, keep a known country if Shopify now sends none.
+                #
+                # TODO(redact): REQUIRED before any customers/redact handler ships.
+                # This upsert writes every customer embedded in a fetched order, with
+                # no check. Because the sync re-fetches any order CHANGED in the
+                # window (updated_at_min), a customer we deleted comes back here as
+                # soon as one of their old orders changes in Shopify (a tag, a
+                # fulfillment, a refund). The orders upsert below keeps such orders
+                # unlinked (empty customer_id stays empty), but this row is
+                # re-created. Fix: before building customer_rows, drop every
+                # customer id on the do-not-restore list (redact log) and load that
+                # order as a guest. See docs/todo.md "Redact requests".
                 if customer_rows:
                     customer_upsert = """
                     INSERT INTO dim_customers (customer_id, merchant_id, created_at, country_code)
