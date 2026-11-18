@@ -131,6 +131,14 @@ After launch, each becomes its own `V` file.
     updated instead of duplicated?
   - Edit an order's shipping or customer, run again: are the columns in the
     `ON CONFLICT ... DO UPDATE` list refreshed?
+  - **Confirm what Shopify sends for a redacted customer.** Create a customer
+    with an order, then redact them (or delete the customer and submit a
+    data-erasure request in the store admin), change the order (add a tag),
+    and run the sync. Does the order still embed the `customer` object (id,
+    `created_at`, address)? Or is `customer` null? The answer decides whether
+    the do-not-restore list (see "Redact requests") is enough on its own. The
+    comment in `extract_shopify.py` that says the customer is NULL after a
+    redaction is an unverified assumption until this is checked.
   - Note what Shopify really returns (field names, `orders_count`, missing
     `customer` on guests) and fix the extractor or the mocks where they differ.
   - Optional first step, no store needed: run the real ETL against the test
@@ -216,12 +224,28 @@ After launch, each becomes its own `V` file.
     (`ON DELETE SET NULL (customer_id)`). Start with a person running the
     delete after the alert (rules.md §1: destructive SQL needs explicit
     confirmation); automate it once the flow is trusted.
-  - **Flaw to avoid:** if the request log has the usual
-    `merchant_id ... ON DELETE CASCADE`, deleting the merchant also deletes
-    the record that the deletion happened. The log needs `merchant_id`
-    **without** a foreign key, and only non-personal fields (ids, request
-    type, timestamps). That is a second exception to rules.md §2, so record
-    it there before adding the table.
+  - **The redact log: a small config/reference table in the database.** It
+    records every redact request (merchant id, customer id for
+    `customers/redact`, request type, received time, deadline, done time).
+    It is not Shopify data; it is our own bookkeeping, like
+    `schema_migrations`. It has two jobs: proof that we deleted, and the
+    **do-not-restore list** (next bullet).
+    - **Flaw to avoid:** if the log has the usual
+      `merchant_id ... ON DELETE CASCADE`, deleting the merchant also deletes
+      the record that the deletion happened. The log needs `merchant_id`
+      **without** a foreign key, and only non-personal fields (ids, request
+      type, timestamps). That is a second exception to rules.md §2, so record
+      it there before adding the table.
+  - **Do-not-restore list (required before the redact handler ships).**
+    Re-fetching an order (the sync asks Shopify for orders by `updated_at`)
+    can bring a deleted customer back: the customer upsert re-creates the
+    `dim_customers` row, and `customer_id = EXCLUDED.customer_id` in the
+    orders upsert re-links the order. So at the start of each sync, read the
+    redacted customer ids for the merchant from the redact log (the daily job
+    remembers nothing between runs, so the list must live in the database).
+    For every incoming order whose customer id is on the list: set
+    `customer_id = None` (treat it as a guest checkout) and do not write a
+    `dim_customers` row. Add a test with a redacted id in the payload.
 - [ ] **Uninstall without deleting.** On `app/uninstalled`, mark the merchant
   inactive (e.g. `dim_merchants.status` + `uninstalled_at`) and stop its
   syncs; only `shop/redact` deletes. A reinstall before then reactivates the

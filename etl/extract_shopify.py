@@ -215,8 +215,11 @@ def extract_and_load_orders(days_back=7):
                 # that can change after the order was placed:
                 #   financial_status      paid -> partially_refunded -> refunded
                 #   gross/discount/tax    order edits
-                #   customer_id           a different customer attached (or NULL
-                #                         after a customers/redact deletion)
+                #   customer_id           a different customer attached. CAUTION: a
+                #                         customer we erased after customers/redact
+                #                         must not be re-linked here. What Shopify
+                #                         sends for a redacted customer is unverified;
+                #                         see docs/todo.md "Redact requests".
                 #   shipping_collected    shipping edited
                 #   gateway_fee_est       estimated from total_price, which can change
                 # NOT updated on purpose: order_timestamp / order_date (fixed once
