@@ -31,8 +31,10 @@ What it does not cover:
 
 Run:  python -m pytest tests -v
 """
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from unittest import mock
+from urllib.parse import parse_qs, urlparse
 
 import pytest
 
@@ -48,6 +50,9 @@ COL_ORDER_ID = 0
 COL_MERCHANT_ID = 1
 COL_CUSTOMER_ID = 2
 COL_ORDER_DATE = 4
+COL_GROSS_SALES = 6
+COL_SHIPPING = 9
+COL_GATEWAY_FEE = 10
 COL_IS_FIRST_ORDER = 11
 
 # fact_refunds record tuple: (refund_id, merchant_id, order_id,
@@ -239,10 +244,38 @@ def test_request_asks_for_orders_changed_not_created():
         shopify.extract_and_load_orders(days_back=1)
 
     url = get.call_args.args[0]
-    assert "updated_at_min=" in url
-    assert "created_at_min" not in url
-    # UTC marker present, so Shopify does not have to guess the timezone.
-    assert "updated_at_min=20" in url and "Z&limit=250" in url
+    params = parse_qs(urlparse(url).query)
+    assert "created_at_min" not in params
+    # Exactly one updated_at_min, in UTC ("Z") with no fractional seconds:
+    # strptime raises if the format ever changes.
+    [value] = params["updated_at_min"]
+    sent = datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    # days_back=1 -> about 24 hours ago (a minute of slack for a slow test run).
+    age = datetime.now(timezone.utc) - sent
+    assert timedelta(hours=24) <= age < timedelta(hours=24, minutes=1)
+
+
+def test_money_is_exact_decimal_and_fee_rounds_half_up():
+    """Amounts are Decimal (exact cents), and the estimated fee rounds half-up.
+
+    15.00 * 0.029 + 0.30 = 0.735 exactly -> 0.74. With float it is stored as
+    0.73499999... and rounded to 0.73, a cent off on every such order.
+    """
+    [row] = _run_sync([_order(90, total_price="15.00", total_line_items_price="25.10",
+                              total_shipping_price_set={"shop_money": {"amount": "4.99"}})])
+    assert row[COL_GROSS_SALES] == Decimal("25.10")
+    assert row[COL_SHIPPING] == Decimal("4.99")
+    assert row[COL_GATEWAY_FEE] == Decimal("0.74")
+    assert all(isinstance(row[i], Decimal)
+               for i in (COL_GROSS_SALES, COL_SHIPPING, COL_GATEWAY_FEE))
+
+
+def test_missing_or_null_money_fields_are_zero():
+    """Absent amounts and a null shipping block load as 0, without crashing."""
+    [row] = _run_sync([_order(91, total_price=None, total_shipping_price_set=None)])
+    assert row[COL_GROSS_SALES] == Decimal("0.00")
+    assert row[COL_SHIPPING] == Decimal("0.00")
+    assert row[COL_GATEWAY_FEE] == Decimal("0.00")
 
 
 def test_order_upsert_overwrites_changeable_columns_only():

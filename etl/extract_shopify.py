@@ -8,7 +8,7 @@ Run:  python -m etl.extract_shopify
 import os
 import psycopg2
 import requests
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from psycopg2.extras import execute_values
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -24,6 +24,23 @@ HEADERS = {
     "X-Shopify-Access-Token": ACCESS_TOKEN,
     "Content-Type": "application/json"
 }
+
+
+CENT = Decimal("0.01")
+# Estimated payment fee per order: 2.9% of the total + 0.30 (standard
+# Stripe / Shopify Payments card rate). Decimal so the cents are exact.
+GATEWAY_FEE_RATE = Decimal("0.029")
+GATEWAY_FEE_FIXED = Decimal("0.30")
+
+
+def to_money(value) -> Decimal:
+    """Shopify sends money as strings ("25.00"); missing or null means 0.
+
+    Decimal(str(...)) keeps the exact cents. float("25.10") would not.
+    """
+    if value in (None, ""):
+        return Decimal("0.00")
+    return Decimal(str(value))
 
 
 def get_merchant_timezone(cur, merchant_id: int) -> str:
@@ -164,14 +181,23 @@ def extract_and_load_orders(days_back=7):
                     # The merchant's local date, derived from the instant + the shop's
                     # timezone (see local_date), not from the string's own offset.
                     order_date = local_date(order["created_at"], tz_name)
-                    gross_sales = float(order.get("total_line_items_price", 0.00))
-                    discount_amount = float(order.get("total_discounts", 0.00))
-                    tax_amount = float(order.get("total_tax", 0.00))
-                    shipping_collected = float(order.get("total_shipping_price_set", {}).get("shop_money", {}).get("amount", 0.00))
+                    # Money as Decimal, never float: float stores 0.1 as
+                    # 0.1000000000000000055..., so sums and rounding drift by a cent.
+                    gross_sales = to_money(order.get("total_line_items_price"))
+                    discount_amount = to_money(order.get("total_discounts"))
+                    tax_amount = to_money(order.get("total_tax"))
+                    shipping_collected = to_money(
+                        ((order.get("total_shipping_price_set") or {}).get("shop_money") or {}).get("amount")
+                    )
 
-                    # Simple payment gateway estimation (2.9% + 0.30 standard Stripe/Shopify Pay rate)
-                    total_price = float(order.get("total_price", 0.00))
-                    est_fee = round((total_price * 0.029) + 0.30, 2) if total_price > 0 else 0.00
+                    # Simple payment gateway estimation (2.9% + 0.30 standard Stripe/Shopify Pay rate),
+                    # rounded half-up to cents. With float, 15.00 * 0.029 + 0.30 = 0.735 is stored
+                    # as 0.73499999... and rounds to 0.73 instead of 0.74.
+                    total_price = to_money(order.get("total_price"))
+                    est_fee = (
+                        (total_price * GATEWAY_FEE_RATE + GATEWAY_FEE_FIXED).quantize(CENT, rounding=ROUND_HALF_UP)
+                        if total_price > 0 else Decimal("0.00")
+                    )
 
                     # Uses the null-safe `customer` dict above. A guest has no order
                     # history, so orders_count defaults to 1 and the order counts as first.
@@ -280,7 +306,7 @@ def extract_and_load_orders(days_back=7):
         except psycopg2.Error:
             pass  # connection already broken; keep the original error below
         print(
-            f"Shopify sync FAILED for merchant {merchant_id} after {pages_committed} "
+            f"[shopify] sync FAILED for merchant {merchant_id} after {pages_committed} "
             f"committed page(s) ({orders_committed} orders). Those stay loaded; the "
             f"failing page was rolled back. Re-running the sync is safe."
         )
@@ -289,7 +315,7 @@ def extract_and_load_orders(days_back=7):
         conn.close()
 
     print(
-        f"Shopify sync complete for merchant {merchant_id}: {pages_committed} page(s), "
+        f"[shopify] sync complete for merchant {merchant_id}: {pages_committed} page(s), "
         f"{orders_committed} orders (last {days_back} days)."
     )
 
