@@ -145,6 +145,32 @@ After launch, each becomes its own `V` file.
   - Optional first step, no store needed: run the real ETL against the test
     DB with only the web call mocked, twice with changed data, to catch SQL
     mistakes.
+- [ ] **Move the Shopify ETL from the REST to the GraphQL Admin API (launch
+  blocker).** `etl/extract_shopify.py` calls the REST endpoint `orders.json`.
+  Shopify's REST docs (https://shopify.dev/docs/api/admin-rest, checked
+  2026-11-18): "The REST Admin API is a legacy API as of October 1, 2024" and
+  "Starting April 1, 2025, all new public apps must be built exclusively with
+  the GraphQL Admin API". No shutdown date is given, so REST is fine for
+  learning and dev-store testing, but a public app must use GraphQL.
+  - Same query, new shape: orders filtered by `updated_at` (GraphQL search
+    syntax, e.g. `query: "updated_at:>=2026-11-17T00:00:00Z"`), with their
+    customer, refunds and money fields.
+  - Paging changes: GraphQL returns `pageInfo { hasNextPage endCursor }`
+    instead of the REST `Link` header.
+  - Rate limit changes: GraphQL charges each query in points from a bucket
+    that refills over time (not "about 2 requests per second"). Read the cost
+    in the response's `extensions.cost` and slow down before running out;
+    `shopify_get`'s retry still covers 429 / 5xx.
+  - Ids change shape: GraphQL ids look like `gid://shopify/Order/1001`. Store
+    only the number so `order_id`, `customer_id` and `refund_id` keep their
+    current values and keys.
+  - Keep the existing tests' behaviour (guests, local dates, refunds, Decimal
+    money, sticky customer rules) and swap the mocked payloads to GraphQL.
+  - Do it together with the development-store test above, so the two
+    versions can be compared on the same orders.
+  - Tip: Shopify's Dev MCP server (docs search and GraphQL query validation
+    for AI agents, no account needed) helps here:
+    `claude mcp add --transport stdio shopify-dev-mcp -- npx -y @shopify/dev-mcp@latest`
 - [ ] **Tenant-first indexes** (agreed). Replace `idx_orders_date` and
   `idx_spend_date` with `(merchant_id, order_date)` and
   `(merchant_id, spend_date)`. Add `(merchant_id, order_id)` on
