@@ -93,12 +93,20 @@ These tasks run once, when the first real merchant data goes live.
 Ordered by priority. Pre-launch, these can go straight into `tables.sql`.
 After launch, each becomes its own `V` file.
 
-- [ ] **Fix the lossy orders upsert** (`etl/extract_shopify.py`). Update all
-  mutable columns on conflict: customer, shipping, fees and first order.
-  Sync with `updated_at_min` instead of `created_at_min`: refunds now load
-  into `fact_refunds` from each order's `refunds` array, but a refund on an
-  order older than the sync window is only picked up once the sync uses
-  `updated_at_min`. Parse money with `Decimal`. Retry on HTTP 429.
+- [ ] **Fix the lossy orders upsert** (`etl/extract_shopify.py`).
+  - [x] The sync asks for orders by `updated_at_min` instead of
+    `created_at_min`, so a refund on an order older than the window is picked
+    up (subject to the 60-day limit below).
+  - [x] On conflict the upsert refreshes `customer_id`, `shipping_collected`
+    and `gateway_fee_est` as well as status and amounts.
+  - [ ] **`is_first_order` is deliberately NOT updated on conflict.** Shopify's
+    `orders_count` is the customer's count *today*, so re-reading it would flip
+    a customer's first order to "repeat" once they place a second one, and
+    blended CAC would drop. The first-load value stays. Proper fix: derive it
+    from our own data (an order is first if it is the customer's earliest
+    order in `fact_orders`), which also fixes backfills of old orders.
+  - [x] Money is parsed with `Decimal`, and requests retry on HTTP 429 / 5xx
+    and network errors (`shopify_get`, honoring `Retry-After`).
   (Connections are now closed in `try/finally`, with rollback on failure.)
 - [ ] **Shopify 60-day order limit.** Without the `read_all_orders` access
   scope, Shopify's Orders API only returns orders *created* in the last 60
@@ -108,6 +116,61 @@ After launch, each becomes its own `V` file.
   `view_customer_metrics.total_spend` stay overstated. Check which scopes the
   app has. Fix: request `read_all_orders`, or receive refunds through the
   `refunds/create` webhook (see "Raw events and webhooks").
+- [ ] **Test the Shopify ETL against a real store (development store).**
+  Today `extract_shopify.py` has only been tested with mocks (fake Shopify
+  response, fake database) and the nightly seed writes fake rows straight into
+  the tables, so the real Shopify call and the real upsert SQL have never run
+  together. Create a free **development store** in a Shopify Partner account
+  and check, end to end against `TEST_DATABASE_URL`:
+  - Create a few test orders by hand (one with a customer, one guest checkout,
+    one in a non-USD currency if possible), then run
+    `python -m etl.extract_shopify`: do the rows land in `dim_customers`,
+    `fact_orders` and `fact_refunds` with the right dates and amounts?
+  - Issue a partial refund in the store admin, run the sync again: does the
+    order come back (does its `updated_at` really change on a refund?), is the
+    refund added to `fact_refunds`, and is the order's `financial_status`
+    updated instead of duplicated?
+  - Edit an order's shipping or customer, run again: are the columns in the
+    `ON CONFLICT ... DO UPDATE` list refreshed?
+  - **Confirm what Shopify sends for a redacted customer.** Create a customer
+    with an order, then redact them (or delete the customer and submit a
+    data-erasure request in the store admin), change the order (add a tag),
+    and run the sync. Does the order still embed the `customer` object (id,
+    `created_at`, address)? Or is `customer` null? The answer decides whether
+    the do-not-restore list (see "Redact requests") is enough on its own. The
+    comment in `extract_shopify.py` that says the customer is NULL after a
+    redaction is an unverified assumption until this is checked.
+  - Note what Shopify really returns (field names, `orders_count`, missing
+    `customer` on guests) and fix the extractor or the mocks where they differ.
+  - Optional first step, no store needed: run the real ETL against the test
+    DB with only the web call mocked, twice with changed data, to catch SQL
+    mistakes.
+- [ ] **Move the Shopify ETL from the REST to the GraphQL Admin API (launch
+  blocker).** `etl/extract_shopify.py` calls the REST endpoint `orders.json`.
+  Shopify's REST docs (https://shopify.dev/docs/api/admin-rest, checked
+  2026-11-18): "The REST Admin API is a legacy API as of October 1, 2024" and
+  "Starting April 1, 2025, all new public apps must be built exclusively with
+  the GraphQL Admin API". No shutdown date is given, so REST is fine for
+  learning and dev-store testing, but a public app must use GraphQL.
+  - Same query, new shape: orders filtered by `updated_at` (GraphQL search
+    syntax, e.g. `query: "updated_at:>=2026-11-17T00:00:00Z"`), with their
+    customer, refunds and money fields.
+  - Paging changes: GraphQL returns `pageInfo { hasNextPage endCursor }`
+    instead of the REST `Link` header.
+  - Rate limit changes: GraphQL charges each query in points from a bucket
+    that refills over time (not "about 2 requests per second"). Read the cost
+    in the response's `extensions.cost` and slow down before running out;
+    `shopify_get`'s retry still covers 429 / 5xx.
+  - Ids change shape: GraphQL ids look like `gid://shopify/Order/1001`. Store
+    only the number so `order_id`, `customer_id` and `refund_id` keep their
+    current values and keys.
+  - Keep the existing tests' behaviour (guests, local dates, refunds, Decimal
+    money, which columns the upsert refreshes) and swap the mocked payloads to GraphQL.
+  - Do it together with the development-store test above, so the two
+    versions can be compared on the same orders.
+  - Tip: Shopify's Dev MCP server (docs search and GraphQL query validation
+    for AI agents, no account needed) helps here:
+    `claude mcp add --transport stdio shopify-dev-mcp -- npx -y @shopify/dev-mcp@latest`
 - [ ] **Tenant-first indexes** (agreed). Replace `idx_orders_date` and
   `idx_spend_date` with `(merchant_id, order_date)` and
   `(merchant_id, spend_date)`. Add `(merchant_id, order_id)` on
@@ -188,12 +251,33 @@ After launch, each becomes its own `V` file.
     (`ON DELETE SET NULL (customer_id)`). Start with a person running the
     delete after the alert (rules.md §1: destructive SQL needs explicit
     confirmation); automate it once the flow is trusted.
-  - **Flaw to avoid:** if the request log has the usual
-    `merchant_id ... ON DELETE CASCADE`, deleting the merchant also deletes
-    the record that the deletion happened. The log needs `merchant_id`
-    **without** a foreign key, and only non-personal fields (ids, request
-    type, timestamps). That is a second exception to rules.md §2, so record
-    it there before adding the table.
+  - **The redact log: a small config/reference table in the database.** It
+    records every redact request (merchant id, customer id for
+    `customers/redact`, request type, received time, deadline, done time).
+    It is not Shopify data; it is our own bookkeeping, like
+    `schema_migrations`. It has two jobs: proof that we deleted, and the
+    **do-not-restore list** (next bullet).
+    - **Flaw to avoid:** if the log has the usual
+      `merchant_id ... ON DELETE CASCADE`, deleting the merchant also deletes
+      the record that the deletion happened. The log needs `merchant_id`
+      **without** a foreign key, and only non-personal fields (ids, request
+      type, timestamps). That is a second exception to rules.md §2, so record
+      it there before adding the table.
+  - **Do-not-restore list (required before the redact handler ships).**
+    Re-fetching an order (the sync asks Shopify for orders by `updated_at`)
+    can bring a deleted customer back: the customer upsert re-creates the
+    `dim_customers` row, and `customer_id = EXCLUDED.customer_id` in the
+    orders upsert re-links the order. So at the start of each sync, read the
+    redacted customer ids for the merchant from the redact log (the daily job
+    remembers nothing between runs, so the list must live in the database).
+    For every incoming order whose customer id is on the list: set
+    `customer_id = None` (treat it as a guest checkout) and do not write a
+    `dim_customers` row. Add a test with a redacted id in the payload.
+    Already in place (permanent rule, not a stopgap): the orders upsert never
+    fills an empty `customer_id` back in, so an order unlinked by a deletion
+    stays unlinked when re-fetched. The list is still needed for what that
+    rule cannot see: the `dim_customers` row being re-created, and orders
+    inserted fresh (e.g. after a data refresh), where there is no old row.
 - [ ] **Uninstall without deleting.** On `app/uninstalled`, mark the merchant
   inactive (e.g. `dim_merchants.status` + `uninstalled_at`) and stop its
   syncs; only `shop/redact` deletes. A reinstall before then reactivates the

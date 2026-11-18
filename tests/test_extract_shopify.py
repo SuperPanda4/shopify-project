@@ -31,8 +31,10 @@ What it does not cover:
 
 Run:  python -m pytest tests -v
 """
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from unittest import mock
+from urllib.parse import parse_qs, urlparse
 
 import pytest
 
@@ -48,6 +50,9 @@ COL_ORDER_ID = 0
 COL_MERCHANT_ID = 1
 COL_CUSTOMER_ID = 2
 COL_ORDER_DATE = 4
+COL_GROSS_SALES = 6
+COL_SHIPPING = 9
+COL_GATEWAY_FEE = 10
 COL_IS_FIRST_ORDER = 11
 
 # fact_refunds record tuple: (refund_id, merchant_id, order_id,
@@ -225,6 +230,165 @@ def test_customers_upserted_before_orders():
 def test_guest_only_page_writes_no_customers():
     """A page of guest orders writes no dim_customers rows at all."""
     assert _run_sync([_order(50, customer=None), _order(51)], table="_order") == ["fact_orders"]
+
+
+def test_request_asks_for_orders_changed_not_created():
+    """The first request filters on updated_at_min, so an old order that got a
+    refund yesterday is fetched again. created_at_min would never return it."""
+    response = mock.Mock(headers={})
+    response.json.return_value = {"orders": []}
+    with mock.patch.object(shopify.requests, "get", return_value=response) as get, \
+         mock.patch.object(shopify, "get_db_connection", return_value=mock.MagicMock()), \
+         mock.patch.object(shopify, "get_merchant_id", return_value=TEST_MERCHANT_ID), \
+         mock.patch.object(shopify, "get_merchant_timezone", return_value=TEST_TIMEZONE):
+        shopify.extract_and_load_orders(days_back=1)
+
+    url = get.call_args.args[0]
+    params = parse_qs(urlparse(url).query)
+    assert "created_at_min" not in params
+    # Exactly one updated_at_min, in UTC ("Z") with no fractional seconds:
+    # strptime raises if the format ever changes.
+    [value] = params["updated_at_min"]
+    sent = datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    # days_back=1 -> about 24 hours ago (a minute of slack for a slow test run).
+    age = datetime.now(timezone.utc) - sent
+    assert timedelta(hours=24) <= age < timedelta(hours=24, minutes=1)
+
+
+def test_money_is_exact_decimal_and_fee_rounds_half_up():
+    """Amounts are Decimal (exact cents), and the estimated fee rounds half-up.
+
+    15.00 * 0.029 + 0.30 = 0.735 exactly -> 0.74. With float it is stored as
+    0.73499999... and rounded to 0.73, a cent off on every such order.
+    """
+    [row] = _run_sync([_order(90, total_price="15.00", total_line_items_price="25.10",
+                              total_shipping_price_set={"shop_money": {"amount": "4.99"}})])
+    assert row[COL_GROSS_SALES] == Decimal("25.10")
+    assert row[COL_SHIPPING] == Decimal("4.99")
+    assert row[COL_GATEWAY_FEE] == Decimal("0.74")
+    assert all(isinstance(row[i], Decimal)
+               for i in (COL_GROSS_SALES, COL_SHIPPING, COL_GATEWAY_FEE))
+
+
+def test_missing_or_null_money_fields_are_zero():
+    """Absent amounts and a null shipping block load as 0, without crashing."""
+    [row] = _run_sync([_order(91, total_price=None, total_shipping_price_set=None)])
+    assert row[COL_GROSS_SALES] == Decimal("0.00")
+    assert row[COL_SHIPPING] == Decimal("0.00")
+    assert row[COL_GATEWAY_FEE] == Decimal("0.00")
+
+
+def test_order_upsert_overwrites_changeable_columns_only():
+    """A re-fetched order refreshes everything that can change after it was
+    placed, but not is_first_order (Shopify's orders_count is the customer's
+    count TODAY, so re-reading it would turn a first order into a repeat)."""
+    queries = []
+
+    def _capture(cur, query, rows):
+        queries.append(query)
+
+    with mock.patch.object(shopify.requests, "get",
+                           return_value=mock.Mock(headers={}, json=lambda: {"orders": [_order(80)]})), \
+         mock.patch.object(shopify, "get_db_connection", return_value=mock.MagicMock()), \
+         mock.patch.object(shopify, "get_merchant_id", return_value=TEST_MERCHANT_ID), \
+         mock.patch.object(shopify, "get_merchant_timezone", return_value=TEST_TIMEZONE), \
+         mock.patch.object(shopify, "execute_values", side_effect=_capture):
+        shopify.extract_and_load_orders(days_back=1)
+
+    order_query = next(q for q in queries if "INSERT INTO fact_orders" in q)
+    update_part = order_query.split("DO UPDATE SET")[1]
+    for column in ("financial_status", "gross_sales", "discount_amount",
+                   "tax_amount", "shipping_collected", "gateway_fee_est"):
+        assert f"{column} = EXCLUDED.{column}" in update_part
+    assert "is_first_order" not in update_part
+    assert "order_date" not in update_part
+
+
+def test_empty_customer_on_our_order_is_never_filled_back_in():
+    """customer_id is refreshed from Shopify EXCEPT when our row has none.
+
+    NULL in fact_orders means guest checkout or a customer we deleted
+    (ON DELETE SET NULL). A re-fetched order must not write the id back, or a
+    deletion would be undone. Checked on the SQL text: the tests have no
+    database, so the CASE's behaviour itself was verified once on the test DB.
+    """
+    queries = []
+    with mock.patch.object(shopify.requests, "get",
+                           return_value=mock.Mock(status_code=200, headers={},
+                                                  json=lambda: {"orders": [_order(81)]})), \
+         mock.patch.object(shopify, "get_db_connection", return_value=mock.MagicMock()), \
+         mock.patch.object(shopify, "get_merchant_id", return_value=TEST_MERCHANT_ID), \
+         mock.patch.object(shopify, "get_merchant_timezone", return_value=TEST_TIMEZONE), \
+         mock.patch.object(shopify, "execute_values",
+                           side_effect=lambda cur, q, rows: queries.append(q)):
+        shopify.extract_and_load_orders(days_back=1)
+
+    order_query = next(q for q in queries if "INSERT INTO fact_orders" in q)
+    update_part = " ".join(order_query.split("DO UPDATE SET")[1].split())
+    assert ("customer_id = CASE WHEN fact_orders.customer_id IS NULL THEN NULL "
+            "ELSE EXCLUDED.customer_id END") in update_part
+    # No plain overwrite anywhere else in the update list.
+    assert "customer_id = EXCLUDED.customer_id" not in update_part
+
+
+# --- Retries (shopify_get) -------------------------------------------------
+def _http(status, retry_after=None):
+    """A fake HTTP response: raise_for_status() raises for 4xx/5xx, like requests."""
+    response = mock.Mock(status_code=status,
+                         headers={"Retry-After": retry_after} if retry_after else {})
+    if status >= 400:
+        response.raise_for_status.side_effect = shopify.requests.HTTPError(f"HTTP {status}")
+    return response
+
+
+def _shopify_get(responses):
+    """Call shopify_get with requests.get returning `responses` in turn; sleep is
+    mocked, so the test does not actually wait. Returns (result, get, sleep)."""
+    with mock.patch.object(shopify.requests, "get", side_effect=responses) as get, \
+         mock.patch.object(shopify.time, "sleep") as sleep:
+        result = shopify.shopify_get("https://example/orders.json", TEST_MERCHANT_ID)
+    return result, get, sleep
+
+
+def test_429_waits_retry_after_then_succeeds():
+    """A 429 with Retry-After: 2.0 waits 2 seconds, then the retry succeeds."""
+    ok = _http(200)
+    result, get, sleep = _shopify_get([_http(429, retry_after="2.0"), ok])
+    assert result is ok
+    assert get.call_count == 2
+    sleep.assert_called_once_with(2.0)
+
+
+def test_5xx_and_network_errors_use_growing_waits():
+    """No Retry-After: waits 1, 2, 4 s; a timeout counts as a temporary failure too."""
+    ok = _http(200)
+    result, get, sleep = _shopify_get(
+        [_http(503), shopify.requests.Timeout("slow"), _http(500), ok])
+    assert result is ok
+    assert [c.args[0] for c in sleep.call_args_list] == [1.0, 2.0, 4.0]
+
+
+def test_gives_up_after_max_attempts():
+    """Five 429s in a row: the error is raised (the run stops; pages before stay)."""
+    with pytest.raises(shopify.requests.HTTPError):
+        _shopify_get([_http(429)] * shopify.MAX_ATTEMPTS)
+
+
+def test_huge_retry_after_is_capped():
+    """A Retry-After of an hour is capped, so one response cannot stall the job."""
+    _, _, sleep = _shopify_get([_http(429, retry_after="3600"), _http(200)])
+    sleep.assert_called_once_with(shopify.MAX_RETRY_WAIT_SECONDS)
+
+
+@pytest.mark.parametrize("status", [401, 404])
+def test_permanent_errors_are_not_retried(status):
+    """A bad token (401) or wrong URL (404) will not fix itself: fail at once."""
+    with mock.patch.object(shopify.requests, "get", return_value=_http(status)) as get, \
+         mock.patch.object(shopify.time, "sleep") as sleep:
+        with pytest.raises(shopify.requests.HTTPError):
+            shopify.shopify_get("https://example/orders.json", TEST_MERCHANT_ID)
+    assert get.call_count == 1
+    sleep.assert_not_called()
 
 
 def _run_with_conn(conn, orders, execute_side_effect=None):
