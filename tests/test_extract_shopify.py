@@ -44,8 +44,10 @@ import etl.extract_shopify as shopify
 # extract_and_load_orders (must match the INSERT column order there):
 # (order_id, merchant_id, customer_id, order_timestamp, order_date,
 #  financial_status, gross_sales, discount_amount,
-#  tax_amount, shipping_collected, gateway_fee_est, is_first_order)
-# Refunds are no longer a column here; they go to fact_refunds.
+#  tax_amount, shipping_collected, gateway_fee_est)
+# Refunds are no longer a column here; they go to fact_refunds. There is no
+# is_first_order column either: view_daily_summary derives first orders.
+ORDER_ROW_LEN = 11
 COL_ORDER_ID = 0
 COL_MERCHANT_ID = 1
 COL_CUSTOMER_ID = 2
@@ -53,7 +55,6 @@ COL_ORDER_DATE = 4
 COL_GROSS_SALES = 6
 COL_SHIPPING = 9
 COL_GATEWAY_FEE = 10
-COL_IS_FIRST_ORDER = 11
 
 # fact_refunds record tuple: (refund_id, merchant_id, order_id,
 # refund_timestamp, refund_date, refund_amount, note)
@@ -113,18 +114,18 @@ def _run_sync(orders, timezone=TEST_TIMEZONE, table="fact_orders"):
 
 
 @pytest.mark.parametrize(
-    "order, expected_customer_id, expected_first_order",
+    "order, expected_customer_id",
     [
         # 1. Guest checkout: Shopify sends the key with a null value.
-        pytest.param(_order(1, customer=None), None, True, id="guest-customer-null"),
+        pytest.param(_order(1, customer=None), None, id="guest-customer-null"),
         # 2. Payload with no "customer" key at all.
-        pytest.param(_order(2), None, True, id="customer-key-missing"),
-        # 3. Returning customer with prior orders -> not a first order.
+        pytest.param(_order(2), None, id="customer-key-missing"),
+        # 3. Returning customer with prior orders.
         pytest.param(_order(3, customer={"id": 9001, "orders_count": 3}),
-                     9001, False, id="returning-customer"),
+                     9001, id="returning-customer"),
     ],
 )
-def test_customer_handling(order, expected_customer_id, expected_first_order):
+def test_customer_handling(order, expected_customer_id):
     """Each case loads exactly one row without crashing, with the right customer fields."""
     rows = _run_sync([order])
 
@@ -134,7 +135,8 @@ def test_customer_handling(order, expected_customer_id, expected_first_order):
     # Tenant scoping: the row is tagged with the merchant it belongs to.
     assert row[COL_MERCHANT_ID] == TEST_MERCHANT_ID
     assert row[COL_CUSTOMER_ID] == expected_customer_id
-    assert row[COL_IS_FIRST_ORDER] is expected_first_order
+    # One value per INSERT column; no first-order flag is written.
+    assert len(row) == ORDER_ROW_LEN
 
 
 def test_guest_order_does_not_block_rest_of_page():
@@ -280,8 +282,9 @@ def test_missing_or_null_money_fields_are_zero():
 
 def test_order_upsert_overwrites_changeable_columns_only():
     """A re-fetched order refreshes everything that can change after it was
-    placed, but not is_first_order (Shopify's orders_count is the customer's
-    count TODAY, so re-reading it would turn a first order into a repeat)."""
+    placed, and no first-order flag is written at all: Shopify's orders_count
+    is the customer's count TODAY, so view_daily_summary derives first orders
+    from fact_orders instead."""
     queries = []
 
     def _capture(cur, query, rows):
@@ -300,7 +303,7 @@ def test_order_upsert_overwrites_changeable_columns_only():
     for column in ("financial_status", "gross_sales", "discount_amount",
                    "tax_amount", "shipping_collected", "gateway_fee_est"):
         assert f"{column} = EXCLUDED.{column}" in update_part
-    assert "is_first_order" not in update_part
+    assert "is_first_order" not in order_query
     assert "order_date" not in update_part
 
 

@@ -81,7 +81,10 @@ CREATE TABLE IF NOT EXISTS fact_orders (
     shipping_cost       NUMERIC(10, 2) DEFAULT 0.00,
     cogs_total          NUMERIC(10, 2) DEFAULT 0.00,
     gateway_fee_est     NUMERIC(10, 2) DEFAULT 0.00,
-    is_first_order      BOOLEAN DEFAULT FALSE,
+    -- No is_first_order column: "is this the customer's first order?" is
+    -- worked out from this table in view_daily_summary (earliest order per
+    -- customer). A stored flag from Shopify's orders_count went wrong for
+    -- orders loaded after the customer had ordered again.
     PRIMARY KEY (merchant_id, order_id),
     -- Same-tenant customer only. MATCH SIMPLE (the default) skips the check
     -- when customer_id is NULL, so guest orders are allowed.

@@ -99,12 +99,16 @@ After launch, each becomes its own `V` file.
     up (subject to the 60-day limit below).
   - [x] On conflict the upsert refreshes `customer_id`, `shipping_collected`
     and `gateway_fee_est` as well as status and amounts.
-  - [ ] **`is_first_order` is deliberately NOT updated on conflict.** Shopify's
-    `orders_count` is the customer's count *today*, so re-reading it would flip
-    a customer's first order to "repeat" once they place a second one, and
-    blended CAC would drop. The first-load value stays. Proper fix: derive it
-    from our own data (an order is first if it is the customer's earliest
-    order in `fact_orders`), which also fixes backfills of old orders.
+  - [x] **First orders are derived, not stored.** Shopify's `orders_count`
+    is the customer's count *today*, so a stored flag went wrong for any
+    order loaded after the customer ordered again. `fact_orders` no longer
+    has `is_first_order`; `view_daily_summary` counts an order as a new
+    customer when it is that customer's earliest order in `fact_orders`.
+    Guest checkouts are excluded from `new_customers` / CAC and reported in
+    `guest_orders`. Exact once a merchant's full history is loaded (first
+    load, `read_all_orders`). Existing databases keep a leftover
+    `is_first_order` column until the pre-launch rebuild (SOP §4a); nothing
+    reads or writes it.
   - [x] Money is parsed with `Decimal`, and requests retry on HTTP 429 / 5xx
     and network errors (`shopify_get`, honoring `Retry-After`).
   (Connections are now closed in `try/finally`, with rollback on failure.)
