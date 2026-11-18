@@ -93,12 +93,19 @@ These tasks run once, when the first real merchant data goes live.
 Ordered by priority. Pre-launch, these can go straight into `tables.sql`.
 After launch, each becomes its own `V` file.
 
-- [ ] **Fix the lossy orders upsert** (`etl/extract_shopify.py`). Update all
-  mutable columns on conflict: customer, shipping, fees and first order.
-  Sync with `updated_at_min` instead of `created_at_min`: refunds now load
-  into `fact_refunds` from each order's `refunds` array, but a refund on an
-  order older than the sync window is only picked up once the sync uses
-  `updated_at_min`. Parse money with `Decimal`. Retry on HTTP 429.
+- [ ] **Fix the lossy orders upsert** (`etl/extract_shopify.py`).
+  - [x] The sync asks for orders by `updated_at_min` instead of
+    `created_at_min`, so a refund on an order older than the window is picked
+    up (subject to the 60-day limit below).
+  - [x] On conflict the upsert refreshes `customer_id`, `shipping_collected`
+    and `gateway_fee_est` as well as status and amounts.
+  - [ ] **`is_first_order` is deliberately NOT updated on conflict.** Shopify's
+    `orders_count` is the customer's count *today*, so re-reading it would flip
+    a customer's first order to "repeat" once they place a second one, and
+    blended CAC would drop. The first-load value stays. Proper fix: derive it
+    from our own data (an order is first if it is the customer's earliest
+    order in `fact_orders`), which also fixes backfills of old orders.
+  - [ ] Parse money with `Decimal`. Retry on HTTP 429.
   (Connections are now closed in `try/finally`, with rollback on failure.)
 - [ ] **Shopify 60-day order limit.** Without the `read_all_orders` access
   scope, Shopify's Orders API only returns orders *created* in the last 60
@@ -108,6 +115,27 @@ After launch, each becomes its own `V` file.
   `view_customer_metrics.total_spend` stay overstated. Check which scopes the
   app has. Fix: request `read_all_orders`, or receive refunds through the
   `refunds/create` webhook (see "Raw events and webhooks").
+- [ ] **Test the Shopify ETL against a real store (development store).**
+  Today `extract_shopify.py` has only been tested with mocks (fake Shopify
+  response, fake database) and the nightly seed writes fake rows straight into
+  the tables, so the real Shopify call and the real upsert SQL have never run
+  together. Create a free **development store** in a Shopify Partner account
+  and check, end to end against `TEST_DATABASE_URL`:
+  - Create a few test orders by hand (one with a customer, one guest checkout,
+    one in a non-USD currency if possible), then run
+    `python -m etl.extract_shopify`: do the rows land in `dim_customers`,
+    `fact_orders` and `fact_refunds` with the right dates and amounts?
+  - Issue a partial refund in the store admin, run the sync again: does the
+    order come back (does its `updated_at` really change on a refund?), is the
+    refund added to `fact_refunds`, and is the order's `financial_status`
+    updated instead of duplicated?
+  - Edit an order's shipping or customer, run again: are the columns in the
+    `ON CONFLICT ... DO UPDATE` list refreshed?
+  - Note what Shopify really returns (field names, `orders_count`, missing
+    `customer` on guests) and fix the extractor or the mocks where they differ.
+  - Optional first step, no store needed: run the real ETL against the test
+    DB with only the web call mocked, twice with changed data, to catch SQL
+    mistakes.
 - [ ] **Tenant-first indexes** (agreed). Replace `idx_orders_date` and
   `idx_spend_date` with `(merchant_id, order_date)` and
   `(merchant_id, spend_date)`. Add `(merchant_id, order_id)` on

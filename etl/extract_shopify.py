@@ -10,7 +10,7 @@ import psycopg2
 import requests
 from decimal import Decimal
 from psycopg2.extras import execute_values
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 # Shared helpers: DB connection from DATABASE_URL, tenant id from MERCHANT_ID.
@@ -113,8 +113,14 @@ def extract_and_load_orders(days_back=7):
     # every row must carry it, or the insert fails / data loses its tenant.
     merchant_id = get_merchant_id()
 
-    created_at_min = (datetime.utcnow() - timedelta(days=days_back)).isoformat()
-    url = f"https://{SHOPIFY_DOMAIN}/admin/api/{API_VERSION}/orders.json?status=any&created_at_min={created_at_min}&limit=250"
+    # Ask for orders CHANGED in the window, not only orders created in it.
+    # Shopify refreshes an order's updated_at when it gets a refund, an edit or a
+    # status change, so an old order that changed yesterday comes back and its
+    # new state (and its refunds) is upserted. With created_at_min such an
+    # order was never requested again. The "Z" marks the time as UTC, so
+    # Shopify does not have to guess a timezone.
+    updated_at_min = (datetime.now(timezone.utc) - timedelta(days=days_back)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    url = f"https://{SHOPIFY_DOMAIN}/admin/api/{API_VERSION}/orders.json?status=any&updated_at_min={updated_at_min}&limit=250"
 
     conn = get_db_connection()
     # Progress, reported on failure so a partial load is explicit: pages
@@ -204,6 +210,19 @@ def extract_and_load_orders(days_back=7):
 
                 # 2. Orders. The conflict target is the composite tenant key
                 #    (merchant_id, order_id), matching the primary key.
+                #
+                # When an order we already have comes back, overwrite every column
+                # that can change after the order was placed:
+                #   financial_status      paid -> partially_refunded -> refunded
+                #   gross/discount/tax    order edits
+                #   customer_id           a different customer attached (or NULL
+                #                         after a customers/redact deletion)
+                #   shipping_collected    shipping edited
+                #   gateway_fee_est       estimated from total_price, which can change
+                # NOT updated on purpose: order_timestamp / order_date (fixed once
+                # placed) and is_first_order. Shopify's orders_count is the
+                # customer's count TODAY, so re-reading it would flip a customer's
+                # first order to "repeat" as soon as they place a second one.
                 upsert_query = """
                 INSERT INTO fact_orders (
                     order_id, merchant_id, customer_id, order_timestamp, order_date,
@@ -211,10 +230,13 @@ def extract_and_load_orders(days_back=7):
                     tax_amount, shipping_collected, gateway_fee_est, is_first_order
                 ) VALUES %s
                 ON CONFLICT (merchant_id, order_id) DO UPDATE SET
+                    customer_id = EXCLUDED.customer_id,
                     financial_status = EXCLUDED.financial_status,
                     gross_sales = EXCLUDED.gross_sales,
                     discount_amount = EXCLUDED.discount_amount,
-                    tax_amount = EXCLUDED.tax_amount;
+                    tax_amount = EXCLUDED.tax_amount,
+                    shipping_collected = EXCLUDED.shipping_collected,
+                    gateway_fee_est = EXCLUDED.gateway_fee_est;
                 """
                 execute_values(cur, upsert_query, order_records)
 

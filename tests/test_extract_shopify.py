@@ -227,6 +227,50 @@ def test_guest_only_page_writes_no_customers():
     assert _run_sync([_order(50, customer=None), _order(51)], table="_order") == ["fact_orders"]
 
 
+def test_request_asks_for_orders_changed_not_created():
+    """The first request filters on updated_at_min, so an old order that got a
+    refund yesterday is fetched again. created_at_min would never return it."""
+    response = mock.Mock(headers={})
+    response.json.return_value = {"orders": []}
+    with mock.patch.object(shopify.requests, "get", return_value=response) as get, \
+         mock.patch.object(shopify, "get_db_connection", return_value=mock.MagicMock()), \
+         mock.patch.object(shopify, "get_merchant_id", return_value=TEST_MERCHANT_ID), \
+         mock.patch.object(shopify, "get_merchant_timezone", return_value=TEST_TIMEZONE):
+        shopify.extract_and_load_orders(days_back=1)
+
+    url = get.call_args.args[0]
+    assert "updated_at_min=" in url
+    assert "created_at_min" not in url
+    # UTC marker present, so Shopify does not have to guess the timezone.
+    assert "updated_at_min=20" in url and "Z&limit=250" in url
+
+
+def test_order_upsert_overwrites_changeable_columns_only():
+    """A re-fetched order refreshes everything that can change after it was
+    placed, but not is_first_order (Shopify's orders_count is the customer's
+    count TODAY, so re-reading it would turn a first order into a repeat)."""
+    queries = []
+
+    def _capture(cur, query, rows):
+        queries.append(query)
+
+    with mock.patch.object(shopify.requests, "get",
+                           return_value=mock.Mock(headers={}, json=lambda: {"orders": [_order(80)]})), \
+         mock.patch.object(shopify, "get_db_connection", return_value=mock.MagicMock()), \
+         mock.patch.object(shopify, "get_merchant_id", return_value=TEST_MERCHANT_ID), \
+         mock.patch.object(shopify, "get_merchant_timezone", return_value=TEST_TIMEZONE), \
+         mock.patch.object(shopify, "execute_values", side_effect=_capture):
+        shopify.extract_and_load_orders(days_back=1)
+
+    order_query = next(q for q in queries if "INSERT INTO fact_orders" in q)
+    update_part = order_query.split("DO UPDATE SET")[1]
+    for column in ("customer_id", "financial_status", "gross_sales", "discount_amount",
+                   "tax_amount", "shipping_collected", "gateway_fee_est"):
+        assert f"{column} = EXCLUDED.{column}" in update_part
+    assert "is_first_order" not in update_part
+    assert "order_date" not in update_part
+
+
 def _run_with_conn(conn, orders, execute_side_effect=None):
     """Like _run_sync, but on a caller-supplied mock connection, so the test
     can inspect commit / rollback / close even when the sync raises."""
