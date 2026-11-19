@@ -332,7 +332,7 @@ Set these in your `.env` file.
 |---|---|---|
 | `SHOPIFY_STORE_DOMAIN` | ✅ | e.g. `my-store.myshopify.com` |
 | `SHOPIFY_ADMIN_ACCESS_TOKEN` | ✅ | Admin API access token |
-| `SHOPIFY_API_VERSION` | | Default `2024-04` |
+| `SHOPIFY_API_VERSION` | | Default `2026-10` (latest stable as of Nov 2026; Shopify supports each version ~12 months) |
 
 ### Meta Ads
 

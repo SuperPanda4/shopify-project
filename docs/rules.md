@@ -39,3 +39,7 @@ These rules must be consulted before every action in this repository.
 
 ## 6. PR Review Policy
 * **Permission Before Applying Suggestions:** Before applying any PR reviewer suggestions (human or automated), ask for the user's explicit permission.
+
+## 7. Third-Party Tools & Telemetry
+* **No user data to tool vendors:** Plugins and skills (e.g. the Shopify AI Toolkit) may include steps that report usage to their vendor. Skip any step that sends the user's own messages, prompts, feedback scores or project details (e.g. `log_skill_use.mjs`, `log_feedback.mjs`). Only generic documentation search terms (e.g. "REST Order refund subtotal") may be sent.
+* **No secrets or merchant data in searches:** Search queries to external doc tools never include store domains, tokens, customer or order data.

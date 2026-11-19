@@ -19,7 +19,7 @@ from etl.db import get_db_connection, get_merchant_id
 
 SHOPIFY_DOMAIN = os.getenv("SHOPIFY_STORE_DOMAIN")
 ACCESS_TOKEN = os.getenv("SHOPIFY_ADMIN_ACCESS_TOKEN")
-API_VERSION = os.getenv("SHOPIFY_API_VERSION", "2024-04")
+API_VERSION = os.getenv("SHOPIFY_API_VERSION", "2026-10")
 
 HEADERS = {
     "X-Shopify-Access-Token": ACCESS_TOKEN,
