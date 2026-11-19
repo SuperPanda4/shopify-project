@@ -1,58 +1,58 @@
-"""Offline regression tests for etl/extract_shopify.py (Shopify orders -> fact_orders, fact_refunds).
+"""Offline regression tests for etl/extract_shopify.py (Shopify GraphQL orders ->
+dim_customers, fact_orders, fact_refunds).
 
-Guards the guest-checkout fix: Shopify sends "customer": null for guest
-orders, which used to crash the whole sync with AttributeError.
-
-No network, no database: the Shopify API call (requests.get), the DB
+No network, no database: the Shopify call (requests.post), the DB
 connection, the tenant and timezone lookups and execute_values are all
 mocked, and the rows that would be upserted are captured per target table.
 
+How the fake Shopify works: every request is a POST of a GraphQL query.
+_FakeShopify looks at WHICH query was sent and answers like Shopify would:
+  * OrdersChangedSince -> the next page of orders (pages given by the test);
+  * OrderLineItems     -> the remaining line items of one big order;
+  * RefundLineItems    -> the refunded items of one refund.
+
 What it covers:
-* Only Shopify orders (not products, collections, or carts).
-* Fictional order payloads, each with just the fields the extractor reads
-  (id, created_at, financial_status, total_price, and customer).
-* Customer handling in extract_and_load_orders, with three cases:
-  - guest checkout, where "customer" is null (no crash, customer_id is None,
-    counted as a first order);
-  - "customer" key missing entirely (same result as the guest case);
-  - returning customer with prior orders (customer_id set, not a first order).
-* A guest order in the middle of a page does not stop the other orders on
-  that page from loading.
+* Customer handling: guest ("customer": null), customer missing, known customer.
+* A guest order in the middle of a page does not stop the other orders.
 * Each loaded row carries the merchant_id from the mocked tenant lookup.
-* order_date is the merchant's LOCAL date, derived from the timestamp and the
-  merchant's timezone (mocked dim_merchants lookup), not the string's offset.
-* Refunds embedded in an order become fact_refunds rows, one per refund,
-  dated on the refund day in the shop's timezone, with refund_amount = sum of
-  refund_line_items[].subtotal.
+* order_date is the merchant's LOCAL date (timestamp + merchant timezone).
+* Refunds become fact_refunds rows, one per refund, dated on the refund day,
+  with refund_amount = sum of refundLineItems[].subtotalSet.
+* Field mapping: GraphQL ids/money/status -> the same columns as before
+  (numeric ids, Decimal money, lowercase financial_status).
+* gross_sales sums ALL line items, also those past the first page.
+* Paging over several order pages with endCursor.
+* Retries: HTTP 429 / 5xx / network errors, and GraphQL THROTTLED (HTTP 200
+  with an error in the body); other GraphQL errors fail at once.
 
 What it does not cover:
-* Pagination (the Link header loop), HTTP errors, and the SQL statement
-  itself. The upsert is captured, not run against a database.
+* The SQL statements themselves (captured, not run against a database).
+* Real query costs (only a real store can tell; the sync prints them).
 
 Run:  python -m pytest tests -v
 """
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from unittest import mock
-from urllib.parse import parse_qs, urlparse
 
 import pytest
 
 import etl.extract_shopify as shopify
 
-# Column positions in each fact_orders record tuple built by
-# extract_and_load_orders (must match the INSERT column order there):
+# Column positions in each fact_orders record tuple built by order_record
+# (must match the INSERT column order there):
 # (order_id, merchant_id, customer_id, order_timestamp, order_date,
 #  financial_status, gross_sales, discount_amount,
 #  tax_amount, shipping_collected, gateway_fee_est)
-# Refunds are no longer a column here; they go to fact_refunds. There is no
-# is_first_order column either: view_daily_summary derives first orders.
 ORDER_ROW_LEN = 11
 COL_ORDER_ID = 0
 COL_MERCHANT_ID = 1
 COL_CUSTOMER_ID = 2
 COL_ORDER_DATE = 4
+COL_STATUS = 5
 COL_GROSS_SALES = 6
+COL_DISCOUNT = 7
+COL_TAX = 8
 COL_SHIPPING = 9
 COL_GATEWAY_FEE = 10
 
@@ -63,6 +63,7 @@ REF_MERCHANT_ID = 1
 REF_ORDER_ID = 2
 REF_DATE = 4
 REF_AMOUNT = 5
+REF_NOTE = 6
 
 # Fake merchant timezone returned by the mocked dim_merchants lookup.
 TEST_TIMEZONE = "America/New_York"
@@ -71,31 +72,93 @@ TEST_TIMEZONE = "America/New_York"
 TEST_MERCHANT_ID = 42
 
 
+# --- Fake GraphQL payloads ---------------------------------------------------
+def _money(amount):
+    """A GraphQL MoneyBag: {"shopMoney": {"amount": "25.00"}}."""
+    return {"shopMoney": {"amount": amount}}
+
+
+def _items(*amounts, has_next=False, cursor=None):
+    """A line-item list as GraphQL returns it: nodes + pageInfo."""
+    return {"pageInfo": {"hasNextPage": has_next, "endCursor": cursor},
+            "nodes": [{"originalTotalSet": _money(a)} for a in amounts]}
+
+
+def _customer(customer_id, created_at=None, country=None):
+    return {"legacyResourceId": str(customer_id), "createdAt": created_at,
+            "defaultAddress": {"countryCodeV2": country} if country else None}
+
+
+def _refund(refund_id, created_at, note=None):
+    return {"id": f"gid://shopify/Refund/{refund_id}", "legacyResourceId": str(refund_id),
+            "createdAt": created_at, "note": note}
+
+
 def _order(order_id, **extra):
-    """Minimal Shopify order payload with only the fields the extractor needs."""
+    """Minimal GraphQL order with only the fields the extractor reads.
+    Ids come as strings ("1001"), like Shopify's legacyResourceId."""
     base = {
-        "id": order_id,
-        "created_at": "2026-11-01T10:00:00Z",
-        "financial_status": "paid",
-        "total_price": "25.00",
+        "id": f"gid://shopify/Order/{order_id}",
+        "legacyResourceId": str(order_id),
+        "createdAt": "2026-11-01T10:00:00Z",
+        "displayFinancialStatus": "PAID",
+        "totalDiscountsSet": _money("0.00"),
+        "totalTaxSet": _money("0.00"),
+        "totalShippingPriceSet": _money("0.00"),
+        "totalPriceSet": _money("25.00"),
+        "customer": None,
+        "lineItems": _items("25.00"),
+        "refunds": [],
     }
     base.update(extra)
     return base
 
 
-def _run_sync(orders, timezone=TEST_TIMEZONE, table="fact_orders"):
-    """Run extract_and_load_orders against a mocked one-page Shopify response.
+def _ok(body):
+    """A fake HTTP 200 response carrying a GraphQL body."""
+    response = mock.Mock(status_code=200, headers={})
+    response.json.return_value = body
+    return response
 
-    Returns the record tuples passed to execute_values for `table`, i.e. the
-    rows that would be upserted into it ("dim_customers", "fact_orders" or
-    "fact_refunds"). table="_order" returns the tables in the order they
-    were written, to check FK ordering.
+
+class _FakeShopify:
+    """Answers each POST according to the query it carries (see module doc).
+
+    pages:            list of order lists, one per page of OrdersChangedSince
+    refund_lines:     {refund gid: [subtotal, ...]} for RefundLineItems
+    more_line_items:  {order gid: [amount, ...]} for OrderLineItems
     """
-    # One page of orders and no Link header, so pagination stops after it.
-    response = mock.Mock(headers={})
-    response.json.return_value = {"orders": orders}
 
-    captured = {"dim_customers": [], "fact_orders": [], "fact_refunds": [], "_order": []}
+    def __init__(self, pages, refund_lines=None, more_line_items=None):
+        self.pages = pages
+        self.refund_lines = refund_lines or {}
+        self.more_line_items = more_line_items or {}
+        self.order_requests = []     # variables of every OrdersChangedSince call
+
+    def __call__(self, url, headers=None, json=None, timeout=None):
+        query, variables = json["query"], json["variables"]
+        if "OrdersChangedSince" in query:
+            self.order_requests.append(dict(variables))
+            index = int(variables["after"] or 0)          # cursor = page number
+            has_next = index + 1 < len(self.pages)
+            return _ok({"data": {"orders": {
+                "pageInfo": {"hasNextPage": has_next, "endCursor": str(index + 1) if has_next else None},
+                "nodes": self.pages[index] if self.pages else []}}})
+        if "RefundLineItems" in query:
+            lines = self.refund_lines.get(variables["id"], [])
+            return _ok({"data": {"refund": {"refundLineItems": {
+                "pageInfo": {"hasNextPage": False, "endCursor": None},
+                "nodes": [{"subtotalSet": _money(a)} for a in lines]}}}})
+        if "OrderLineItems" in query:
+            return _ok({"data": {"order": {"lineItems": _items(*self.more_line_items[variables["id"]])}}})
+        raise AssertionError(f"unexpected query: {query[:40]}")
+
+
+def _run(fake, timezone=TEST_TIMEZONE, conn=None, execute_side_effect=None):
+    """Run extract_and_load_orders against `fake`. Returns the captured rows per table
+    ("dim_customers", "fact_orders", "fact_refunds"), the queries, and "_order":
+    the tables in the order they were written (to check FK ordering)."""
+    captured = {"dim_customers": [], "fact_orders": [], "fact_refunds": [], "_order": [], "_queries": []}
 
     def _capture(cur, query, rows):
         # Route each upsert's rows by the table named in its INSERT.
@@ -103,35 +166,42 @@ def _run_sync(orders, timezone=TEST_TIMEZONE, table="fact_orders"):
                       if f"INSERT INTO {t}" in query)
         captured[target].extend(rows)
         captured["_order"].append(target)
+        captured["_queries"].append(query)
 
-    with mock.patch.object(shopify.requests, "get", return_value=response), \
-         mock.patch.object(shopify, "get_db_connection", return_value=mock.MagicMock()), \
+    with mock.patch.object(shopify.requests, "post", side_effect=fake), \
+         mock.patch.object(shopify, "get_db_connection", return_value=conn or mock.MagicMock()), \
          mock.patch.object(shopify, "get_merchant_id", return_value=TEST_MERCHANT_ID), \
          mock.patch.object(shopify, "get_merchant_timezone", return_value=timezone), \
-         mock.patch.object(shopify, "execute_values", side_effect=_capture):
+         mock.patch.object(shopify, "execute_values", side_effect=execute_side_effect or _capture):
         shopify.extract_and_load_orders(days_back=1)
-    return captured[table]
+    return captured
 
 
+def _run_sync(orders, timezone=TEST_TIMEZONE, table="fact_orders", **fake_kwargs):
+    """One page of `orders`; returns the rows captured for `table`."""
+    return _run(_FakeShopify([orders], **fake_kwargs), timezone=timezone)[table]
+
+
+# --- Customers ---------------------------------------------------------------
 @pytest.mark.parametrize(
     "order, expected_customer_id",
     [
         # 1. Guest checkout: Shopify sends the key with a null value.
         pytest.param(_order(1, customer=None), None, id="guest-customer-null"),
         # 2. Payload with no "customer" key at all.
-        pytest.param(_order(2), None, id="customer-key-missing"),
-        # 3. Returning customer with prior orders.
-        pytest.param(_order(3, customer={"id": 9001, "orders_count": 3}),
-                     9001, id="returning-customer"),
+        pytest.param({k: v for k, v in _order(2).items() if k != "customer"}, None,
+                     id="customer-key-missing"),
+        # 3. Known customer: the string id becomes a number.
+        pytest.param(_order(3, customer=_customer(9001)), 9001, id="known-customer"),
     ],
 )
 def test_customer_handling(order, expected_customer_id):
-    """Each case loads exactly one row without crashing, with the right customer fields."""
+    """Each case loads exactly one row without crashing, with the right customer."""
     rows = _run_sync([order])
 
     assert len(rows) == 1
     row = rows[0]
-    assert row[COL_ORDER_ID] == order["id"]
+    assert row[COL_ORDER_ID] == int(order["legacyResourceId"])
     # Tenant scoping: the row is tagged with the merchant it belongs to.
     assert row[COL_MERCHANT_ID] == TEST_MERCHANT_ID
     assert row[COL_CUSTOMER_ID] == expected_customer_id
@@ -142,63 +212,11 @@ def test_customer_handling(order, expected_customer_id):
 def test_guest_order_does_not_block_rest_of_page():
     """A guest order mixed into a page must not stop the other orders from loading."""
     rows = _run_sync([
-        _order(10, customer={"id": 1, "orders_count": 1}),
+        _order(10, customer=_customer(1)),
         _order(11, customer=None),
-        _order(12, customer={"id": 2, "orders_count": 5}),
+        _order(12, customer=_customer(2)),
     ])
-
     assert [r[COL_ORDER_ID] for r in rows] == [10, 11, 12]
-
-
-@pytest.mark.parametrize(
-    "created_at, timezone, expected",
-    [
-        # Shopify-style shop-local offset: same day as the string says.
-        pytest.param("2026-01-31T23:30:00-05:00", "America/New_York", "2026-01-31", id="shop-local-offset"),
-        # Same instant (04:30 UTC on Feb 1) for a Berlin shop: already Feb 1
-        # there. Slicing the string ([:10]) would wrongly give Jan 31.
-        pytest.param("2026-01-31T23:30:00-05:00", "Europe/Berlin", "2026-02-01", id="other-timezone"),
-        # UTC timestamp ("Z") late in the evening: still the previous day in New York.
-        pytest.param("2026-02-01T03:00:00Z", "America/New_York", "2026-01-31", id="utc-input"),
-    ],
-)
-def test_order_date_is_merchant_local_date(created_at, timezone, expected):
-    """order_date comes from the instant plus the merchant's timezone."""
-    [row] = _run_sync([_order(20, created_at=created_at)], timezone=timezone)
-    assert row[COL_ORDER_DATE].isoformat() == expected
-
-
-def test_timestamp_without_offset_is_rejected():
-    """A timestamp with no UTC offset is ambiguous, so the sync refuses it."""
-    with pytest.raises(ValueError):
-        _run_sync([_order(21, created_at="2026-01-31T23:30:00")])
-
-
-def test_refunds_become_fact_refunds_rows():
-    """Each refund is its own row, dated on the refund day (shop timezone)."""
-    order = _order(
-        30,
-        refunds=[
-            # Two partial refunds on different days: both dates are kept.
-            {"id": 501, "created_at": "2026-02-02T10:00:00-05:00", "note": "damaged",
-             "refund_line_items": [{"subtotal": "10.00"}]},
-            # 01:00 UTC on Mar 6 is still Mar 5 in New York.
-            {"id": 502, "created_at": "2026-03-06T01:00:00Z",
-             "refund_line_items": [{"subtotal": "20.00"}, {"subtotal": 10}]},
-        ],
-    )
-    refunds = _run_sync([order], table="fact_refunds")
-
-    assert [r[REF_REFUND_ID] for r in refunds] == [501, 502]
-    assert all(r[REF_MERCHANT_ID] == TEST_MERCHANT_ID for r in refunds)
-    assert all(r[REF_ORDER_ID] == 30 for r in refunds)
-    assert [r[REF_DATE].isoformat() for r in refunds] == ["2026-02-02", "2026-03-05"]
-    assert [r[REF_AMOUNT] for r in refunds] == [Decimal("10.00"), Decimal("30.00")]
-
-
-def test_order_without_refunds_writes_no_refund_rows():
-    """No refunds key (or an empty list) loads the order and no refund rows."""
-    assert _run_sync([_order(31), _order(32, refunds=[])], table="fact_refunds") == []
 
 
 def test_customers_upserted_before_orders():
@@ -208,21 +226,18 @@ def test_customers_upserted_before_orders():
     order matters: orders first would fail the FK and roll back the page.
     """
     page = [
-        _order(40, customer={"id": 777, "created_at": "2025-06-01T09:00:00-04:00",
-                             "default_address": {"country_code": "US"}}),
+        _order(40, customer=_customer(777, "2025-06-01T09:00:00-04:00", "US")),
         _order(41, customer=None),                       # guest: no customer row
-        _order(42, customer={"id": 777}),                # same customer again
-        _order(43, customer={"id": 888}),                # no created_at / address
+        _order(42, customer=_customer(777)),             # same customer again
+        _order(43, customer=_customer(888)),             # no createdAt / address
     ]
     customers = _run_sync(page, table="dim_customers")
 
     # One row per customer (deduplicated), guests skipped, tagged with the tenant.
     assert [c[0] for c in customers] == [777, 888]
-    assert all(c[1] == TEST_MERCHANT_ID for c in customers)
-    # 777's first, detailed row wins; the sparser repeat on order 42 must not
-    # overwrite its created_at or country.
+    # 777's first, detailed row wins; the sparser repeat must not overwrite it.
     assert customers[0] == (777, TEST_MERCHANT_ID, "2025-06-01T09:00:00-04:00", "US")
-    # 888 has no created_at/address: falls back to the order's created_at
+    # 888 has no createdAt/address: falls back to the order's createdAt
     # (column is NOT NULL) and a NULL country.
     assert customers[1] == (888, TEST_MERCHANT_ID, "2026-11-01T10:00:00Z", None)
 
@@ -231,73 +246,146 @@ def test_customers_upserted_before_orders():
 
 def test_guest_only_page_writes_no_customers():
     """A page of guest orders writes no dim_customers rows at all."""
-    assert _run_sync([_order(50, customer=None), _order(51)], table="_order") == ["fact_orders"]
+    assert _run_sync([_order(50), _order(51)], table="_order") == ["fact_orders"]
 
 
-def test_request_asks_for_orders_changed_not_created():
-    """The first request filters on updated_at_min, so an old order that got a
-    refund yesterday is fetched again. created_at_min would never return it."""
-    response = mock.Mock(headers={})
-    response.json.return_value = {"orders": []}
-    with mock.patch.object(shopify.requests, "get", return_value=response) as get, \
-         mock.patch.object(shopify, "get_db_connection", return_value=mock.MagicMock()), \
-         mock.patch.object(shopify, "get_merchant_id", return_value=TEST_MERCHANT_ID), \
-         mock.patch.object(shopify, "get_merchant_timezone", return_value=TEST_TIMEZONE):
-        shopify.extract_and_load_orders(days_back=1)
+# --- Dates -------------------------------------------------------------------
+@pytest.mark.parametrize(
+    "created_at, timezone, expected",
+    [
+        pytest.param("2026-01-31T23:30:00-05:00", "America/New_York", "2026-01-31", id="shop-local-offset"),
+        # Same instant (04:30 UTC on Feb 1) for a Berlin shop: already Feb 1
+        # there. Slicing the string ([:10]) would wrongly give Jan 31.
+        pytest.param("2026-01-31T23:30:00-05:00", "Europe/Berlin", "2026-02-01", id="other-timezone"),
+        # GraphQL sends UTC ("Z"): late evening in New York is the previous day.
+        pytest.param("2026-02-01T03:00:00Z", "America/New_York", "2026-01-31", id="utc-input"),
+    ],
+)
+def test_order_date_is_merchant_local_date(created_at, timezone, expected):
+    """order_date comes from the instant plus the merchant's timezone."""
+    [row] = _run_sync([_order(20, createdAt=created_at)], timezone=timezone)
+    assert row[COL_ORDER_DATE].isoformat() == expected
 
-    url = get.call_args.args[0]
-    params = parse_qs(urlparse(url).query)
-    assert "created_at_min" not in params
-    # Exactly one updated_at_min, in UTC ("Z") with no fractional seconds:
-    # strptime raises if the format ever changes.
-    [value] = params["updated_at_min"]
-    sent = datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
-    # days_back=1 -> about 24 hours ago (a minute of slack for a slow test run).
-    age = datetime.now(timezone.utc) - sent
-    assert timedelta(hours=24) <= age < timedelta(hours=24, minutes=1)
+
+def test_timestamp_without_offset_is_rejected():
+    """A timestamp with no UTC offset is ambiguous, so the sync refuses it."""
+    with pytest.raises(ValueError):
+        _run_sync([_order(21, createdAt="2026-01-31T23:30:00")])
+
+
+# --- Refunds -----------------------------------------------------------------
+def test_refunds_become_fact_refunds_rows():
+    """Each refund is its own row, dated on the refund day (shop timezone),
+    with the amount summed from its refunded line items (query 3)."""
+    order = _order(30, refunds=[
+        # Two partial refunds on different days: both dates are kept.
+        _refund(501, "2026-02-02T15:00:00Z", note="damaged"),
+        # 01:00 UTC on Mar 6 is still Mar 5 in New York.
+        _refund(502, "2026-03-06T01:00:00Z"),
+    ])
+    refunds = _run_sync([order], table="fact_refunds", refund_lines={
+        "gid://shopify/Refund/501": ["10.00"],
+        "gid://shopify/Refund/502": ["20.00", "10"],
+    })
+
+    assert [r[REF_REFUND_ID] for r in refunds] == [501, 502]
+    assert all(r[REF_MERCHANT_ID] == TEST_MERCHANT_ID for r in refunds)
+    assert all(r[REF_ORDER_ID] == 30 for r in refunds)
+    assert [r[REF_DATE].isoformat() for r in refunds] == ["2026-02-02", "2026-03-05"]
+    assert [r[REF_AMOUNT] for r in refunds] == [Decimal("10.00"), Decimal("30.00")]
+    assert [r[REF_NOTE] for r in refunds] == ["damaged", None]
+
+
+def test_order_without_refunds_writes_no_refund_rows():
+    """An empty or missing refunds list loads the order and no refund rows."""
+    no_key = {k: v for k, v in _order(32).items() if k != "refunds"}
+    assert _run_sync([_order(31), no_key], table="fact_refunds") == []
+
+
+# --- Field mapping and money -------------------------------------------------
+def test_graphql_fields_map_to_the_same_columns():
+    """Every GraphQL field lands in the column its REST twin used to fill."""
+    [row] = _run_sync([_order(
+        95,
+        displayFinancialStatus="PARTIALLY_REFUNDED",
+        totalDiscountsSet=_money("3.00"),
+        totalTaxSet=_money("4.20"),
+        totalShippingPriceSet=_money("4.99"),
+        lineItems=_items("10.00", "15.10"),
+    )])
+    # Lowercase, because the views filter on 'paid', 'partially_refunded', ...
+    assert row[COL_STATUS] == "partially_refunded"
+    assert row[COL_GROSS_SALES] == Decimal("25.10")      # 10.00 + 15.10, before discounts
+    assert row[COL_DISCOUNT] == Decimal("3.00")
+    assert row[COL_TAX] == Decimal("4.20")
+    assert row[COL_SHIPPING] == Decimal("4.99")
+    assert isinstance(row[COL_ORDER_ID], int)
+
+
+def test_gross_sales_includes_line_items_past_the_first_page():
+    """A big order's first 20 items arrive with the order; the rest are fetched
+    with query 2. Without that, gross_sales would silently miss them."""
+    order = _order(96, lineItems=_items("10.00", "5.00", has_next=True, cursor="c1"))
+    [row] = _run_sync([order], more_line_items={"gid://shopify/Order/96": ["2.50", "2.50"]})
+    assert row[COL_GROSS_SALES] == Decimal("20.00")
+
+
+def test_null_status_is_stored_as_null():
+    [row] = _run_sync([_order(97, displayFinancialStatus=None)])
+    assert row[COL_STATUS] is None
 
 
 def test_money_is_exact_decimal_and_fee_rounds_half_up():
-    """Amounts are Decimal (exact cents), and the estimated fee rounds half-up.
-
-    15.00 * 0.029 + 0.30 = 0.735 exactly -> 0.74. With float it is stored as
-    0.73499999... and rounded to 0.73, a cent off on every such order.
-    """
-    [row] = _run_sync([_order(90, total_price="15.00", total_line_items_price="25.10",
-                              total_shipping_price_set={"shop_money": {"amount": "4.99"}})])
-    assert row[COL_GROSS_SALES] == Decimal("25.10")
-    assert row[COL_SHIPPING] == Decimal("4.99")
+    """15.00 * 0.029 + 0.30 = 0.735 exactly -> 0.74. With float it is stored as
+    0.73499999... and rounded to 0.73, a cent off on every such order."""
+    [row] = _run_sync([_order(90, totalPriceSet=_money("15.00"))])
     assert row[COL_GATEWAY_FEE] == Decimal("0.74")
     assert all(isinstance(row[i], Decimal)
                for i in (COL_GROSS_SALES, COL_SHIPPING, COL_GATEWAY_FEE))
 
 
 def test_missing_or_null_money_fields_are_zero():
-    """Absent amounts and a null shipping block load as 0, without crashing."""
-    [row] = _run_sync([_order(91, total_price=None, total_shipping_price_set=None)])
+    """Null money blocks and an order with no line items load as 0, without crashing."""
+    [row] = _run_sync([_order(91, totalPriceSet=None, totalShippingPriceSet=None,
+                              lineItems=None)])
     assert row[COL_GROSS_SALES] == Decimal("0.00")
     assert row[COL_SHIPPING] == Decimal("0.00")
     assert row[COL_GATEWAY_FEE] == Decimal("0.00")
 
 
+# --- Request and paging ------------------------------------------------------
+def test_request_asks_for_orders_changed_not_created():
+    """The filter is on updated_at, so an old order that got a refund yesterday
+    is fetched again. created_at would never return it."""
+    fake = _FakeShopify([[]])
+    _run(fake)
+    [variables] = fake.order_requests
+    search = variables["query"]
+    assert search.startswith("updated_at:>='") and "created_at" not in search
+    # UTC ("Z") with no fractional seconds: strptime raises if the format changes.
+    value = search[len("updated_at:>='"):-1]
+    sent = datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    # days_back=1 -> about 24 hours ago (a minute of slack for a slow test run).
+    age = datetime.now(timezone.utc) - sent
+    assert timedelta(hours=24) <= age < timedelta(hours=24, minutes=1)
+
+
+def test_follows_end_cursor_through_all_pages():
+    """Page 2 is asked for with page 1's endCursor; the loop stops when
+    hasNextPage is false. Each page commits on its own."""
+    fake = _FakeShopify([[_order(1), _order(2)], [_order(3)]])
+    conn = mock.MagicMock()
+    rows = _run(fake, conn=conn)["fact_orders"]
+    assert [r[COL_ORDER_ID] for r in rows] == [1, 2, 3]
+    assert [v["after"] for v in fake.order_requests] == [None, "1"]
+    assert conn.commit.call_count == 2
+
+
+# --- Upsert SQL --------------------------------------------------------------
 def test_order_upsert_overwrites_changeable_columns_only():
     """A re-fetched order refreshes everything that can change after it was
-    placed, and no first-order flag is written at all: Shopify's orders_count
-    is the customer's count TODAY, so view_daily_summary derives first orders
-    from fact_orders instead."""
-    queries = []
-
-    def _capture(cur, query, rows):
-        queries.append(query)
-
-    with mock.patch.object(shopify.requests, "get",
-                           return_value=mock.Mock(headers={}, json=lambda: {"orders": [_order(80)]})), \
-         mock.patch.object(shopify, "get_db_connection", return_value=mock.MagicMock()), \
-         mock.patch.object(shopify, "get_merchant_id", return_value=TEST_MERCHANT_ID), \
-         mock.patch.object(shopify, "get_merchant_timezone", return_value=TEST_TIMEZONE), \
-         mock.patch.object(shopify, "execute_values", side_effect=_capture):
-        shopify.extract_and_load_orders(days_back=1)
-
+    placed, and no first-order flag is written at all."""
+    queries = _run(_FakeShopify([[_order(80)]]))["_queries"]
     order_query = next(q for q in queries if "INSERT INTO fact_orders" in q)
     update_part = order_query.split("DO UPDATE SET")[1]
     for column in ("financial_status", "gross_sales", "discount_amount",
@@ -312,109 +400,111 @@ def test_empty_customer_on_our_order_is_never_filled_back_in():
 
     NULL in fact_orders means guest checkout or a customer we deleted
     (ON DELETE SET NULL). A re-fetched order must not write the id back, or a
-    deletion would be undone. Checked on the SQL text: the tests have no
-    database, so the CASE's behaviour itself was verified once on the test DB.
+    deletion would be undone. Checked on the SQL text.
     """
-    queries = []
-    with mock.patch.object(shopify.requests, "get",
-                           return_value=mock.Mock(status_code=200, headers={},
-                                                  json=lambda: {"orders": [_order(81)]})), \
-         mock.patch.object(shopify, "get_db_connection", return_value=mock.MagicMock()), \
-         mock.patch.object(shopify, "get_merchant_id", return_value=TEST_MERCHANT_ID), \
-         mock.patch.object(shopify, "get_merchant_timezone", return_value=TEST_TIMEZONE), \
-         mock.patch.object(shopify, "execute_values",
-                           side_effect=lambda cur, q, rows: queries.append(q)):
-        shopify.extract_and_load_orders(days_back=1)
-
+    queries = _run(_FakeShopify([[_order(81)]]))["_queries"]
     order_query = next(q for q in queries if "INSERT INTO fact_orders" in q)
     update_part = " ".join(order_query.split("DO UPDATE SET")[1].split())
     assert ("customer_id = CASE WHEN fact_orders.customer_id IS NULL THEN NULL "
             "ELSE EXCLUDED.customer_id END") in update_part
-    # No plain overwrite anywhere else in the update list.
     assert "customer_id = EXCLUDED.customer_id" not in update_part
 
 
-# --- Retries (shopify_get) -------------------------------------------------
+# --- Retries and rate limits (graphql_request) -------------------------------
 def _http(status, retry_after=None):
     """A fake HTTP response: raise_for_status() raises for 4xx/5xx, like requests."""
     response = mock.Mock(status_code=status,
                          headers={"Retry-After": retry_after} if retry_after else {})
+    response.json.return_value = {"data": {"ok": True}}
     if status >= 400:
         response.raise_for_status.side_effect = shopify.requests.HTTPError(f"HTTP {status}")
     return response
 
 
-def _shopify_get(responses):
-    """Call shopify_get with requests.get returning `responses` in turn; sleep is
-    mocked, so the test does not actually wait. Returns (result, get, sleep)."""
-    with mock.patch.object(shopify.requests, "get", side_effect=responses) as get, \
+def _throttled(requested=700, available=100, restore=100):
+    """HTTP 200 whose body says THROTTLED, with Shopify's bucket numbers."""
+    return _ok({"errors": [{"message": "Throttled", "extensions": {"code": "THROTTLED"}}],
+                "extensions": {"cost": {"requestedQueryCost": requested, "throttleStatus": {
+                    "maximumAvailable": 1000, "currentlyAvailable": available,
+                    "restoreRate": restore}}}})
+
+
+def _graphql(responses):
+    """Call graphql_request with requests.post returning `responses` in turn;
+    sleep is mocked, so the test does not actually wait."""
+    with mock.patch.object(shopify.requests, "post", side_effect=responses) as post, \
          mock.patch.object(shopify.time, "sleep") as sleep:
-        result = shopify.shopify_get("https://example/orders.json", TEST_MERCHANT_ID)
-    return result, get, sleep
+        result = shopify.graphql_request("query { shop { id } }", {}, TEST_MERCHANT_ID)
+    return result, post, sleep
 
 
 def test_429_waits_retry_after_then_succeeds():
-    """A 429 with Retry-After: 2.0 waits 2 seconds, then the retry succeeds."""
-    ok = _http(200)
-    result, get, sleep = _shopify_get([_http(429, retry_after="2.0"), ok])
-    assert result is ok
-    assert get.call_count == 2
+    result, post, sleep = _graphql([_http(429, retry_after="2.0"), _http(200)])
+    assert result == {"ok": True}
+    assert post.call_count == 2
     sleep.assert_called_once_with(2.0)
 
 
 def test_5xx_and_network_errors_use_growing_waits():
     """No Retry-After: waits 1, 2, 4 s; a timeout counts as a temporary failure too."""
-    ok = _http(200)
-    result, get, sleep = _shopify_get(
-        [_http(503), shopify.requests.Timeout("slow"), _http(500), ok])
-    assert result is ok
+    _, _, sleep = _graphql([_http(503), shopify.requests.Timeout("slow"), _http(500), _http(200)])
     assert [c.args[0] for c in sleep.call_args_list] == [1.0, 2.0, 4.0]
 
 
 def test_gives_up_after_max_attempts():
-    """Five 429s in a row: the error is raised (the run stops; pages before stay)."""
     with pytest.raises(shopify.requests.HTTPError):
-        _shopify_get([_http(429)] * shopify.MAX_ATTEMPTS)
+        _graphql([_http(429)] * shopify.MAX_ATTEMPTS)
 
 
 def test_huge_retry_after_is_capped():
-    """A Retry-After of an hour is capped, so one response cannot stall the job."""
-    _, _, sleep = _shopify_get([_http(429, retry_after="3600"), _http(200)])
+    _, _, sleep = _graphql([_http(429, retry_after="3600"), _http(200)])
     sleep.assert_called_once_with(shopify.MAX_RETRY_WAIT_SECONDS)
 
 
 @pytest.mark.parametrize("status", [401, 404])
 def test_permanent_errors_are_not_retried(status):
     """A bad token (401) or wrong URL (404) will not fix itself: fail at once."""
-    with mock.patch.object(shopify.requests, "get", return_value=_http(status)) as get, \
+    with mock.patch.object(shopify.requests, "post", return_value=_http(status)) as post, \
          mock.patch.object(shopify.time, "sleep") as sleep:
         with pytest.raises(shopify.requests.HTTPError):
-            shopify.shopify_get("https://example/orders.json", TEST_MERCHANT_ID)
-    assert get.call_count == 1
+            shopify.graphql_request("query { shop { id } }", {}, TEST_MERCHANT_ID)
+    assert post.call_count == 1
     sleep.assert_not_called()
 
 
-def _run_with_conn(conn, orders, execute_side_effect=None):
-    """Like _run_sync, but on a caller-supplied mock connection, so the test
-    can inspect commit / rollback / close even when the sync raises."""
-    response = mock.Mock(headers={})
-    response.json.return_value = {"orders": orders}
-    with mock.patch.object(shopify.requests, "get", return_value=response), \
-         mock.patch.object(shopify, "get_db_connection", return_value=conn), \
-         mock.patch.object(shopify, "get_merchant_id", return_value=TEST_MERCHANT_ID), \
-         mock.patch.object(shopify, "get_merchant_timezone", return_value=TEST_TIMEZONE), \
-         mock.patch.object(shopify, "execute_values", side_effect=execute_side_effect):
-        shopify.extract_and_load_orders(days_back=1)
+def test_throttled_waits_until_enough_points_then_succeeds():
+    """THROTTLED arrives as HTTP 200. Needs 700 points, has 100, refills 100/s
+    -> waits (700 - 100) / 100 = 6 s, then the retry succeeds."""
+    result, post, sleep = _graphql([_throttled(), _http(200)])
+    assert result == {"ok": True}
+    sleep.assert_called_once_with(6.0)
 
 
+def test_throttled_on_every_attempt_fails():
+    with pytest.raises(shopify.ShopifyGraphQLError, match="Throttled"):
+        _graphql([_throttled()] * shopify.MAX_ATTEMPTS)
+
+
+def test_other_graphql_errors_fail_at_once():
+    """An error in our query (e.g. a misspelt field) comes back as HTTP 200 with
+    an "errors" list. Retrying would not help, so it fails immediately."""
+    bad = _ok({"errors": [{"message": "Field 'x' doesn't exist on type 'Order'"}]})
+    with mock.patch.object(shopify.requests, "post", return_value=bad) as post, \
+         mock.patch.object(shopify.time, "sleep") as sleep:
+        with pytest.raises(shopify.ShopifyGraphQLError, match="doesn't exist"):
+            shopify.graphql_request("query { x }", {}, TEST_MERCHANT_ID)
+    assert post.call_count == 1
+    sleep.assert_not_called()
+
+
+# --- Transactions ------------------------------------------------------------
 def test_failure_rolls_back_closes_and_reraises(capsys):
     """A failing page is rolled back, the connection closed, the error re-raised,
     and the log says how many pages were already committed."""
     conn = mock.MagicMock()
-    # Simulate the DB rejecting the page (e.g. a foreign-key violation).
     with pytest.raises(RuntimeError, match="FK violation"):
-        _run_with_conn(conn, [_order(60)], execute_side_effect=RuntimeError("FK violation"))
-
+        _run(_FakeShopify([[_order(60)]]), conn=conn,
+             execute_side_effect=RuntimeError("FK violation"))
     conn.rollback.assert_called_once()
     conn.commit.assert_not_called()
     conn.close.assert_called_once()
@@ -423,7 +513,7 @@ def test_failure_rolls_back_closes_and_reraises(capsys):
 
 def test_success_commits_and_closes_without_rollback(capsys):
     conn = mock.MagicMock()
-    _run_with_conn(conn, [_order(70), _order(71)])
+    _run(_FakeShopify([[_order(70), _order(71)]]), conn=conn)
     conn.commit.assert_called_once()
     conn.rollback.assert_not_called()
     conn.close.assert_called_once()

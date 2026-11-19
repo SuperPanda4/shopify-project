@@ -150,7 +150,15 @@ After launch, each becomes its own `V` file.
     DB with only the web call mocked, twice with changed data, to catch SQL
     mistakes.
 - [ ] **Move the Shopify ETL from the REST to the GraphQL Admin API (launch
-  blocker).** `etl/extract_shopify.py` calls the REST endpoint `orders.json`.
+  blocker).** CODE DONE 2026-11-19 (offline tests pass, queries validated
+  against the 2026-10 schema). Still open, needs a dev store:
+  - Run the sync on real orders and check the printed `query cost` lines;
+    tune `ORDERS_PER_PAGE` / `LINE_ITEMS_PER_ORDER` so a page stays well
+    under 1,000 points.
+  - Check the stored totals against Shopify's own reports for the same days.
+  - Shopify shows only the last 60 days of orders unless the app has the
+    `read_all_orders` permission; request it before any backfill longer than that.
+  Original notes, kept for reference: `etl/extract_shopify.py` called the REST endpoint `orders.json`.
   Shopify's REST docs (https://shopify.dev/docs/api/admin-rest, checked
   2026-11-18): "The REST Admin API is a legacy API as of October 1, 2024" and
   "Starting April 1, 2025, all new public apps must be built exclusively with
