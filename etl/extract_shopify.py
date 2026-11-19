@@ -48,15 +48,25 @@ GATEWAY_FEE_FIXED = Decimal("0.30")
 # costs about 1 point, and Shopify prices a list by its MAXIMUM size (first: N)
 # before running the query. One query may cost at most 1,000 points, and a
 # standard store refills 100 points per second.
-# Rough cost per order: ~10 for the order fields + ~3 per line item asked for.
-# 10 orders x (10 + 20 line items x 3) = ~700 points: under the 1,000 cap.
-# The real cost of every page is printed (extensions.cost), so these can be
-# tuned with real numbers later.
-ORDERS_PER_PAGE = 10
+# Rules: https://shopify.dev/docs/apps/build/apis/graphql-admin/rate-limits
+# (plain values 0, each object 1, each list priced at its full first: N).
+# Our estimate per order, counting every object:
+#   order 1 + 4 money fields x 2 (MoneyBag + shopMoney)  =  9
+#   customer + defaultAddress                            =  2
+#   lineItems: ~2 + pageInfo 1 + 20 items x 3            = 63
+#   refunds: 10 x 1                                      = 10
+#   total                                                ~ 84
+# 8 orders x 84 + ~3 for the orders list ~= 675 of the 1,000 cap.
+# Too far over the cap and Shopify rejects EVERY page (not retried), so keep
+# this headroom: re-add the numbers when adding a field or raising a size.
+# The real cost of every page is printed (extensions.cost): check it on the
+# dev store and tune these with real numbers.
+ORDERS_PER_PAGE = 8
 LINE_ITEMS_PER_ORDER = 20
 # Refunds are a plain list (no "next page"), so we ask for up to this many and
-# warn if an order reaches it (it may have more that were cut off).
-MAX_REFUNDS_PER_ORDER = 20
+# warn if an order reaches it (it may have more that were cut off). Orders
+# with more than 10 refunds are rare.
+MAX_REFUNDS_PER_ORDER = 10
 
 # Query 1: one page of orders changed since a moment, with everything a row
 # needs. Line items come only partly (first LINE_ITEMS_PER_ORDER); query 2
