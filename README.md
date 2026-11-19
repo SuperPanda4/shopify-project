@@ -311,6 +311,56 @@ To add another platform (Pinterest, Snapchat, ...), write a
 `fetch_*` + `normalize_*` pair that returns `AdSpendRow`s and call
 `upsert_ad_spend()`.
 
+### How the Shopify sync fetches orders (GraphQL)
+
+`etl/extract_shopify.py` reads orders from Shopify's GraphQL Admin API.
+
+**One request = one store.** Every request is a POST to
+`https://<store>.myshopify.com/admin/api/<version>/graphql.json`. The
+domain picks the store, the access token in the header proves that store
+allowed us in, and the body is a query: the "shopping list" of fields we
+want. Shopify answers with exactly those fields, for that one store.
+
+**Paging.** Orders come 10 per page (`ORDERS_PER_PAGE`). Each page ends with
+`pageInfo { hasNextPage endCursor }`: "there is more, and here is a bookmark".
+The next request sends the bookmark as `after`, until `hasNextPage` is false.
+Each page is saved (committed) on its own.
+
+**Nested lists (line items).** An order holds a list of line items, and
+Shopify will not send an unlimited list inside a list. So we ask for the
+first 20 line items of each order (`LINE_ITEMS_PER_ORDER`). Every such list
+carries its own `pageInfo`.
+
+Example: an order with 45 items arrives with 20 items and
+`hasNextPage: true`. If we stopped there, `gross_sales` would count only
+20 of the 45 items: wrong revenue, with no error. So `_all_amounts()` keeps
+asking (query `OrderLineItems`, 100 at a time, with the bookmark) until
+all 45 are added up.
+
+**Refunds.** The order brings its refunds as a short list (id, date, note;
+up to `MAX_REFUNDS_PER_ORDER`, with a warning if an order reaches it). The
+refunded amount needs each refund's own list of refunded items, so the sync
+asks once per refund (query `RefundLineItems`) and adds up their
+`subtotalSet` (after discounts, without tax). Each refund becomes one
+`fact_refunds` row, dated on the day the money went back (shop timezone),
+so a March refund of a January order lowers March, not January.
+
+Example: order 1001 (January, 50.00) gets a 10.00 refund on Feb 2 and a
+30.00 refund on Mar 5 -> two `fact_refunds` rows, 10.00 on 2026-02-02 and
+30.00 on 2026-03-05. Most orders have no refunds, so this costs nothing
+for them.
+
+**Points, not request counts.** Each query costs points (roughly 1 per object
+asked for; a list is priced at its maximum size). A store's bucket refills
+at 100 points per second on a standard plan, and one query may cost at most
+1,000. When the bucket is empty Shopify still answers HTTP 200 but the
+body says `THROTTLED`; `graphql_request()` then waits exactly long enough
+(e.g. needs 700, has 100, refills 100/s -> waits 6 s). Every page prints
+its real cost (`query cost ...`) so the page sizes can be tuned.
+
+**Field mapping** (REST name -> GraphQL name) is listed above
+`ORDERS_QUERY` in the code.
+
 ---
 
 ## Environment Variables

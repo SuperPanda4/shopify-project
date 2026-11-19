@@ -297,6 +297,62 @@ After launch, each becomes its own `V` file.
 
 ---
 
+## 🔑 Launch: app install, store tokens and scheduled syncs
+
+Today nothing does this: one store's domain and token sit in `.env`, and
+the sync is started by hand (`python -m etl.extract_shopify`). The sync
+itself already works per store (one GraphQL request = one store, picked
+by the domain in the URL and the token in the header; see README "How the
+Shopify sync fetches orders").
+
+**Open decision first: is this a web app?** A Shopify app that merchants
+install needs a small web server for at least the install step (Shopify
+redirects the merchant to our URL to hand over the token) and the
+mandatory webhooks (see "Privacy compliance"). Whether the dashboard is
+also a web app (embedded in the Shopify admin or stand-alone) is not
+decided yet. Discuss before starting the items below.
+
+- [ ] **Install flow (OAuth).** When a merchant clicks Install, Shopify
+  sends them to our app's URL; the app exchanges the code it receives for
+  an **access token** for that shop. Create or reactivate the
+  `dim_merchants` row (domain, currency, timezone read from the shop) and
+  save the token. Use Shopify's official library for the chosen language
+  instead of hand-written OAuth. Ask only for the permissions we use
+  (`read_orders`, `read_customers`, `read_products`; `read_all_orders` for
+  backfills older than 60 days).
+- [ ] **Table for store tokens: `merchant_credentials`.** The token is a
+  password to the merchant's store, so it is stored encrypted and apart
+  from the analytics tables. Suggested shape (follows docs/rules.md §2):
+  ```sql
+  CREATE TABLE merchant_credentials (
+      merchant_id      BIGINT NOT NULL REFERENCES dim_merchants(merchant_id) ON DELETE CASCADE,
+      provider         VARCHAR(32) NOT NULL,   -- 'shopify', later 'meta', 'google_ads', 'tiktok'
+      token_encrypted  BYTEA NOT NULL,         -- encrypted with a key from an env var, never plain text
+      scopes           TEXT NOT NULL,          -- permissions granted, e.g. 'read_orders,read_customers'
+      installed_at     TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      updated_at       TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      PRIMARY KEY (merchant_id, provider)
+  );
+  ```
+  The shop domain already lives in `dim_merchants.myshopify_domain`.
+  Decide between an encrypted column like this (key in an env var / GitHub
+  Secret) and a secrets manager; docs/rules.md §4 forbids plain-text
+  secrets. Delete the row on `app/uninstalled` (the token is dead anyway)
+  and on `shop/redact`. Only the sync job and the install handler may read
+  it, never the dashboard's read-only role.
+- [ ] **Sync every store on a schedule.** A scheduled job (e.g. GitHub
+  Actions cron, or the web app's own scheduler) loops over active
+  merchants: for each, read its domain and token, run
+  `extract_and_load_orders` for that `merchant_id`. One store failing
+  must not stop the others. Needs `extract_shopify.py` to take the
+  merchant, domain and token as arguments instead of reading them from
+  `.env`.
+- [ ] **Each store has its own rate-limit bucket**, so stores can sync side
+  by side without slowing each other down; one store's syncs still run one
+  at a time.
+
+---
+
 ## 📊 Reporting: refunds across months and monthly statistics
 
 - [ ] **Refund cohort view.** `view_daily_summary` counts a refund on the day
