@@ -1,4 +1,11 @@
-"""Shopify Admin API orders -> dim_customers, fact_orders, fact_refunds.
+"""Shopify GraphQL Admin API orders -> dim_customers, fact_orders, fact_refunds.
+
+How the data arrives (GraphQL):
+  Every request goes to ONE address, /admin/api/<version>/graphql.json, as a
+  POST whose body is a query ("the shopping list": exactly the fields we
+  want) plus variables (e.g. which page). The store is chosen by the domain
+  in that address and the access token in the headers, so one request always
+  reads ONE store. Shopify answers with JSON shaped like the query.
 
 Per page, in one transaction: the orders' customers, then the orders, then
 their refunds (each step's rows are referenced by the next step's FKs).
@@ -19,7 +26,9 @@ from etl.db import get_db_connection, get_merchant_id
 
 SHOPIFY_DOMAIN = os.getenv("SHOPIFY_STORE_DOMAIN")
 ACCESS_TOKEN = os.getenv("SHOPIFY_ADMIN_ACCESS_TOKEN")
-API_VERSION = os.getenv("SHOPIFY_API_VERSION", "2024-04")
+# Shopify supports each version ~12 months; update it every few months.
+API_VERSION = os.getenv("SHOPIFY_API_VERSION", "2026-10")
+GRAPHQL_URL = f"https://{SHOPIFY_DOMAIN}/admin/api/{API_VERSION}/graphql.json"
 
 HEADERS = {
     "X-Shopify-Access-Token": ACCESS_TOKEN,
@@ -34,6 +43,113 @@ GATEWAY_FEE_RATE = Decimal("0.029")
 GATEWAY_FEE_FIXED = Decimal("0.30")
 
 
+# --- Page sizes and query cost ---------------------------------------------
+# GraphQL limits are counted in "points", not requests. Each object we ask for
+# costs about 1 point, and Shopify prices a list by its MAXIMUM size (first: N)
+# before running the query. One query may cost at most 1,000 points, and a
+# standard store refills 100 points per second.
+# Rules: https://shopify.dev/docs/apps/build/apis/graphql-admin/rate-limits
+# (plain values 0, each object 1, each list priced at its full first: N).
+# Our estimate per order, counting every object:
+#   order 1 + 4 money fields x 2 (MoneyBag + shopMoney)  =  9
+#   customer + defaultAddress                            =  2
+#   lineItems: ~2 + pageInfo 1 + 20 items x 3            = 63
+#   refunds: 10 x 1                                      = 10
+#   total                                                ~ 84
+# 8 orders x 84 + ~3 for the orders list ~= 675 of the 1,000 cap.
+# Too far over the cap and Shopify rejects EVERY page (not retried), so keep
+# this headroom: re-add the numbers when adding a field or raising a size.
+# The real cost of every page is printed (extensions.cost): check it on the
+# dev store and tune these with real numbers.
+ORDERS_PER_PAGE = 8
+LINE_ITEMS_PER_ORDER = 20
+# Refunds are a plain list (no "next page"). Each page asks for up to this
+# many per order (cheap, and almost every order has 0 to 2). An order that
+# fills all of them may have more, so refund_records asks again for that ONE
+# order with room for ALL_REFUNDS_PER_ORDER (query 4). Raising this number
+# instead would make every page dearer for a case almost no order hits.
+MAX_REFUNDS_PER_ORDER = 10
+ALL_REFUNDS_PER_ORDER = 250
+
+# Query 1: one page of orders changed since a moment, with everything a row
+# needs. Line items come only partly (first LINE_ITEMS_PER_ORDER); query 2
+# fetches the rest of a big order. Refund amounts come from query 3.
+# Field mapping from the old REST payload:
+#   id                          -> legacyResourceId (same number; `id` is the
+#                                  "gid://shopify/Order/123" form used by query 2)
+#   created_at                  -> createdAt
+#   financial_status ("paid")   -> displayFinancialStatus ("PAID"), lowercased
+#   total_line_items_price      -> sum of lineItems.originalTotalSet
+#   total_discounts             -> totalDiscountsSet
+#   total_tax                   -> totalTaxSet
+#   total_shipping_price_set    -> totalShippingPriceSet
+#   total_price                 -> totalPriceSet
+#   customer (null for guests)  -> customer (null for guests)
+#   default_address.country_code-> defaultAddress.countryCodeV2
+#   refunds[]                   -> refunds (amounts via query 3)
+# Every ...Set field holds shopMoney (shop currency) and presentmentMoney (the
+# buyer's currency). We always read shopMoney, as REST's plain fields did.
+ORDERS_QUERY = """
+query OrdersChangedSince($first: Int!, $after: String, $query: String!, $lineItemsFirst: Int!) {
+  orders(first: $first, after: $after, query: $query, sortKey: UPDATED_AT) {
+    pageInfo { hasNextPage endCursor }
+    nodes {
+      id
+      legacyResourceId
+      createdAt
+      displayFinancialStatus
+      totalDiscountsSet { shopMoney { amount } }
+      totalTaxSet { shopMoney { amount } }
+      totalShippingPriceSet { shopMoney { amount } }
+      totalPriceSet { shopMoney { amount } }
+      customer { legacyResourceId createdAt defaultAddress { countryCodeV2 } }
+      lineItems(first: $lineItemsFirst) {
+        pageInfo { hasNextPage endCursor }
+        nodes { originalTotalSet { shopMoney { amount } } }
+      }
+      refunds(first: %d) { id legacyResourceId createdAt note }
+    }
+  }
+}
+""" % MAX_REFUNDS_PER_ORDER
+
+# Query 2: the remaining line items of ONE order, 100 at a time.
+ORDER_LINE_ITEMS_QUERY = """
+query OrderLineItems($id: ID!, $after: String) {
+  order(id: $id) {
+    lineItems(first: 100, after: $after) {
+      pageInfo { hasNextPage endCursor }
+      nodes { originalTotalSet { shopMoney { amount } } }
+    }
+  }
+}
+"""
+
+# Query 3: the refunded line items of ONE refund, 100 at a time.
+REFUND_LINE_ITEMS_QUERY = """
+query RefundLineItems($id: ID!, $after: String) {
+  refund(id: $id) {
+    refundLineItems(first: 100, after: $after) {
+      pageInfo { hasNextPage endCursor }
+      nodes { subtotalSet { shopMoney { amount } } }
+    }
+  }
+}
+"""
+
+
+# Query 4: ALL refunds of ONE order, used only when query 1 came back with a
+# full refunds list (MAX_REFUNDS_PER_ORDER), so refunds after the 10th are not
+# lost. ~250 points, and it runs almost never.
+ORDER_REFUNDS_QUERY = """
+query OrderRefunds($id: ID!) {
+  order(id: $id) {
+    refunds(first: %d) { id legacyResourceId createdAt note }
+  }
+}
+""" % ALL_REFUNDS_PER_ORDER
+
+
 def to_money(value) -> Decimal:
     """Shopify sends money as strings ("25.00"); missing or null means 0.
 
@@ -44,19 +160,34 @@ def to_money(value) -> Decimal:
     return Decimal(str(value))
 
 
-# --- Retries ---------------------------------------------------------------
-# Shopify's REST API allows about 2 requests per second per store and answers
-# "429 Too Many Requests" when a run goes faster, with a Retry-After header
-# saying how many seconds to wait (e.g. "2.0"). 5xx means a temporary problem
-# on Shopify's side. Both are worth waiting for; anything else (401 bad token,
-# 404 wrong URL) will not fix itself, so it fails at once.
+def money(money_bag) -> Decimal:
+    """Shop-currency amount of a GraphQL MoneyBag, e.g.
+    {"shopMoney": {"amount": "25.00"}} -> Decimal("25.00"). A null bag is 0."""
+    return to_money(((money_bag or {}).get("shopMoney") or {}).get("amount"))
+
+
+# --- Retries and rate limits -----------------------------------------------
+# Three kinds of "try again later":
+#   * HTTP 429 / 5xx: Shopify is busy or had a temporary problem. A
+#     Retry-After header may say how many seconds to wait.
+#   * Connection error / timeout: the network hiccuped.
+#   * GraphQL "THROTTLED": HTTP says 200 OK, but the body carries
+#     errors[].extensions.code == "THROTTLED" because our points bucket is
+#     empty. The body also says how many points we have and how fast they
+#     refill, so we wait exactly long enough.
+# Anything else (401 bad token, a GraphQL error in our query) will not fix
+# itself, so it fails at once.
 MAX_ATTEMPTS = 5
 RETRY_HTTP_STATUSES = {429, 500, 502, 503, 504}
-MAX_RETRY_WAIT_SECONDS = 60   # never trust a huge Retry-After blindly
+MAX_RETRY_WAIT_SECONDS = 60   # never trust a huge wait blindly
+
+
+class ShopifyGraphQLError(RuntimeError):
+    """Shopify answered, but with errors (other than throttling) in the body."""
 
 
 def _retry_wait(attempt: int, response=None) -> float:
-    """Seconds to wait before the next try.
+    """Seconds to wait before the next try after an HTTP/network problem.
 
     Uses Shopify's Retry-After when it is a number (Shopify sends e.g. "2.0",
     so float, not isdigit), capped at MAX_RETRY_WAIT_SECONDS. Otherwise waits
@@ -69,15 +200,39 @@ def _retry_wait(attempt: int, response=None) -> float:
         return float(2 ** attempt)
 
 
-def shopify_get(url: str, merchant_id: int):
-    """GET one page of the Shopify Admin API, retrying temporary failures.
+def _throttle_wait(body: dict, attempt: int) -> float:
+    """Seconds to wait after a THROTTLED answer.
+
+    Example: the query needs 700 points, 100 are left, 100 refill per second
+    -> wait (700 - 100) / 100 = 6 s. Falls back to 1, 2, 4, 8 s if Shopify
+    did not include the numbers.
+    """
+    cost = (body.get("extensions") or {}).get("cost") or {}
+    status = cost.get("throttleStatus") or {}
+    try:
+        missing = float(cost["requestedQueryCost"]) - float(status["currentlyAvailable"])
+        wait = max(missing, 0) / float(status["restoreRate"])
+        return min(max(wait, 1.0), MAX_RETRY_WAIT_SECONDS)
+    except (KeyError, TypeError, ValueError, ZeroDivisionError):
+        return float(2 ** attempt)
+
+
+def _is_throttled(body: dict) -> bool:
+    return any((err.get("extensions") or {}).get("code") == "THROTTLED"
+               for err in body.get("errors") or [])
+
+
+def graphql_request(query: str, variables: dict, merchant_id: int) -> dict:
+    """POST one GraphQL query to the store, retrying temporary failures.
+    Returns the response's "data" part.
 
     The order of steps matters:
       1. send the request;
-      2. on 429 / 5xx / connection error / timeout: wait and try again, up to
-         MAX_ATTEMPTS in total;
-      3. only then call raise_for_status(). If it were called first, the very
-         first 429 would stop the run and the retry would never happen.
+      2. on 429 / 5xx / connection error / timeout / THROTTLED: wait and try
+         again, up to MAX_ATTEMPTS in total;
+      3. only then raise for a bad HTTP status, then for GraphQL errors.
+         GraphQL reports most problems with HTTP 200 and an "errors" list,
+         so checking the status alone would miss them.
     After the last attempt the error is raised, the current page is rolled
     back by the caller, and pages committed before it stay loaded.
     The access token travels in HEADERS and is never printed.
@@ -86,20 +241,33 @@ def shopify_get(url: str, merchant_id: int):
         last_attempt = attempt == MAX_ATTEMPTS - 1
         response = None
         try:
-            response = requests.get(url, headers=HEADERS, timeout=60)
+            response = requests.post(GRAPHQL_URL, headers=HEADERS,
+                                     json={"query": query, "variables": variables}, timeout=60)
         except (requests.ConnectionError, requests.Timeout) as exc:
             if last_attempt:
                 raise
-            problem = type(exc).__name__
+            problem, wait = type(exc).__name__, _retry_wait(attempt)
         else:
-            if response.status_code not in RETRY_HTTP_STATUSES or last_attempt:
+            if response.status_code in RETRY_HTTP_STATUSES and not last_attempt:
+                problem, wait = f"HTTP {response.status_code}", _retry_wait(attempt, response)
+            else:
                 # Success, a non-temporary error, or retries used up:
                 # raise_for_status() passes a 2xx and raises everything else.
                 response.raise_for_status()
-                return response
-            problem = f"HTTP {response.status_code}"
+                body = response.json()
+                if _is_throttled(body) and not last_attempt:
+                    problem, wait = "THROTTLED", _throttle_wait(body, attempt)
+                else:
+                    if body.get("errors"):
+                        # Only the messages: they describe our query, never data or the token.
+                        messages = "; ".join(e.get("message", "?") for e in body["errors"])
+                        raise ShopifyGraphQLError(f"Shopify GraphQL errors: {messages}")
+                    cost = (body.get("extensions") or {}).get("cost") or {}
+                    if "actualQueryCost" in cost:
+                        print(f"[shopify] query cost {cost['actualQueryCost']} "
+                              f"(asked {cost.get('requestedQueryCost')})")
+                    return body["data"]
 
-        wait = _retry_wait(attempt, response)
         print(f"[shopify] {problem} for merchant {merchant_id}, retrying in {wait:.0f}s "
               f"(attempt {attempt + 2}/{MAX_ATTEMPTS})")
         time.sleep(wait)
@@ -137,28 +305,68 @@ def local_date(timestamp: str, tz_name: str) -> date:
     return moment.astimezone(ZoneInfo(tz_name)).date()
 
 
+# --- Nested lists ------------------------------------------------------------
+# An order's line items are a list INSIDE the order. Query 1 brings only the
+# first LINE_ITEMS_PER_ORDER of them, plus pageInfo.hasNextPage saying whether
+# more exist. Example: an order with 45 items arrives with 20 and
+# hasNextPage=true; without the loop below, gross_sales would silently count
+# only 20 of the 45 items. Refunds' line items work the same way (query 3).
+def _all_amounts(first_page: dict, query: str, gid: str, list_field: str,
+                 owner_field: str, amount_field: str, merchant_id: int) -> Decimal:
+    """Sum `amount_field` over every node of a nested list, following
+    pageInfo.endCursor until hasNextPage is false."""
+    page = first_page or {}
+    total = Decimal("0.00")
+    while True:
+        total += sum((money(node.get(amount_field)) for node in page.get("nodes") or []),
+                     Decimal("0.00"))
+        info = page.get("pageInfo") or {}
+        if not info.get("hasNextPage"):
+            return total
+        data = graphql_request(query, {"id": gid, "after": info["endCursor"]}, merchant_id)
+        page = ((data.get(owner_field) or {}).get(list_field)) or {}
+
+
+def gross_sales(order: dict, merchant_id: int) -> Decimal:
+    """Price x quantity of every line item, before discounts: the GraphQL
+    equivalent of REST's total_line_items_price."""
+    return _all_amounts(order.get("lineItems"), ORDER_LINE_ITEMS_QUERY, order.get("id"),
+                        "lineItems", "order", "originalTotalSet", merchant_id)
+
+
 def refund_records(order: dict, merchant_id: int, tz_name: str) -> list:
-    """fact_refunds rows for one Shopify order payload (one row per refund).
+    """fact_refunds rows for one Shopify order (one row per refund).
 
     refund_amount = merchandise value refunded: the sum of
-    refund_line_items[].subtotal (after discounts, excluding tax). That is the
-    figure net sales subtracts. Shipping refunds and order adjustments are not
-    included yet (docs/todo.md).
+    refundLineItems[].subtotalSet (after discounts, excluding tax). That is
+    the figure net sales subtracts. Shipping refunds and order adjustments
+    are not included yet (docs/todo.md). Costs one extra small query per
+    refund (query 3); most orders have no refunds.
     """
+    refunds = order.get("refunds") or []
+    if len(refunds) >= MAX_REFUNDS_PER_ORDER:
+        # The page's list is full, so there may be more: fetch them all for
+        # this one order. Example: 12 refunds -> the page shows 10, this
+        # returns all 12.
+        data = graphql_request(ORDER_REFUNDS_QUERY, {"id": order["id"]}, merchant_id)
+        refunds = (data.get("order") or {}).get("refunds") or refunds
+        if len(refunds) >= ALL_REFUNDS_PER_ORDER:
+            print(f"[shopify] WARNING order {order.get('legacyResourceId')} has "
+                  f"{len(refunds)}+ refunds; only the first {ALL_REFUNDS_PER_ORDER} are loaded.")
     records = []
-    for refund in order.get("refunds") or []:
-        amount = sum(
-            (Decimal(str(item.get("subtotal") or "0")) for item in refund.get("refund_line_items") or []),
-            Decimal("0.00"),
-        )
+    for refund in refunds:
+        first_page = (graphql_request(REFUND_LINE_ITEMS_QUERY, {"id": refund["id"], "after": None},
+                                      merchant_id).get("refund") or {}).get("refundLineItems")
+        amount = _all_amounts(first_page, REFUND_LINE_ITEMS_QUERY, refund["id"],
+                              "refundLineItems", "refund", "subtotalSet", merchant_id)
         records.append((
-            refund["id"],
+            int(refund["legacyResourceId"]),
             merchant_id,
-            order["id"],
-            refund["created_at"],
+            int(order["legacyResourceId"]),
+            refund["createdAt"],
             # Dated when the money went back, in the shop's timezone, so a
             # later refund never rewrites the order day's figures.
-            local_date(refund["created_at"], tz_name),
+            local_date(refund["createdAt"], tz_name),
             amount,
             refund.get("note"),
         ))
@@ -166,25 +374,64 @@ def refund_records(order: dict, merchant_id: int, tz_name: str) -> list:
 
 
 def customer_record(order: dict, merchant_id: int):
-    """dim_customers row for the customer embedded in an order, or None for a guest.
+    """dim_customers row for the customer on an order, or None for a guest.
 
     fact_orders has a foreign key (merchant_id, customer_id) -> dim_customers,
     so every non-guest order's customer must exist BEFORE the order is
-    inserted. The order payload already carries the fields we need:
-      - created_at: when the customer was created (falls back to the order's
-        created_at if Shopify omits it, since the column is NOT NULL);
-      - default_address.country_code: may be missing -> NULL.
+    inserted. The order already carries the fields we need:
+      - createdAt: when the customer was created (falls back to the order's
+        createdAt if missing, since the column is NOT NULL);
+      - defaultAddress.countryCodeV2: may be missing -> NULL.
     email_hash is not filled here (no email is read or stored by this ETL).
+    Guest checkouts arrive as "customer": null; `or {}` turns both "null" and
+    "missing" into an empty dict, so they return None instead of crashing.
     """
     customer = order.get("customer") or {}
-    if not customer.get("id"):
+    if not customer.get("legacyResourceId"):
         return None
-    address = customer.get("default_address") or {}
+    address = customer.get("defaultAddress") or {}
     return (
-        customer["id"],
+        int(customer["legacyResourceId"]),
         merchant_id,
-        customer.get("created_at") or order["created_at"],
-        address.get("country_code"),
+        customer.get("createdAt") or order["createdAt"],
+        address.get("countryCodeV2"),
+    )
+
+
+def order_record(order: dict, merchant_id: int, tz_name: str) -> tuple:
+    """fact_orders row for one GraphQL order (column order = the INSERT below)."""
+    customer = order.get("customer") or {}
+    customer_id = customer.get("legacyResourceId")
+    # Money as Decimal, never float: float stores 0.1 as
+    # 0.1000000000000000055..., so sums and rounding drift by a cent.
+    total_price = money(order.get("totalPriceSet"))
+    # Simple payment gateway estimation (2.9% + 0.30 standard Stripe/Shopify Pay rate),
+    # rounded half-up to cents. With float, 15.00 * 0.029 + 0.30 = 0.735 is stored
+    # as 0.73499999... and rounds to 0.73 instead of 0.74.
+    est_fee = (
+        (total_price * GATEWAY_FEE_RATE + GATEWAY_FEE_FIXED).quantize(CENT, rounding=ROUND_HALF_UP)
+        if total_price > 0 else Decimal("0.00")
+    )
+    # GraphQL says "PARTIALLY_REFUNDED", REST said "partially_refunded". The
+    # views filter on the lowercase words, so store them lowercase as before.
+    status = order.get("displayFinancialStatus")
+    # No "first order" flag here: Shopify's orders count is the customer's
+    # count TODAY, so it is wrong for any order loaded after the customer
+    # ordered again. view_daily_summary works it out from fact_orders.
+    return (
+        int(order["legacyResourceId"]),
+        merchant_id,
+        int(customer_id) if customer_id else None,
+        order["createdAt"],
+        # The merchant's local date, derived from the instant + the shop's
+        # timezone (see local_date), not from the string's own offset.
+        local_date(order["createdAt"], tz_name),
+        status.lower() if status else None,
+        gross_sales(order, merchant_id),
+        money(order.get("totalDiscountsSet")),
+        money(order.get("totalTaxSet")),
+        money(order.get("totalShippingPriceSet")),
+        est_fee,
     )
 
 
@@ -196,11 +443,18 @@ def extract_and_load_orders(days_back=7):
     # Ask for orders CHANGED in the window, not only orders created in it.
     # Shopify refreshes an order's updated_at when it gets a refund, an edit or a
     # status change, so an old order that changed yesterday comes back and its
-    # new state (and its refunds) is upserted. With created_at_min such an
+    # new state (and its refunds) is upserted. With created_at such an
     # order was never requested again. The "Z" marks the time as UTC, so
     # Shopify does not have to guess a timezone.
-    updated_at_min = (datetime.now(timezone.utc) - timedelta(days=days_back)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    url = f"https://{SHOPIFY_DOMAIN}/admin/api/{API_VERSION}/orders.json?status=any&updated_at_min={updated_at_min}&limit=250"
+    # Note: without the read_all_orders permission Shopify only shows the
+    # last 60 days of orders, whatever the window says.
+    updated_since = (datetime.now(timezone.utc) - timedelta(days=days_back)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    variables = {
+        "first": ORDERS_PER_PAGE,
+        "after": None,                       # None = start at the first page
+        "query": f"updated_at:>='{updated_since}'",
+        "lineItemsFirst": LINE_ITEMS_PER_ORDER,
+    }
 
     conn = get_db_connection()
     # Progress, reported on failure so a partial load is explicit: pages
@@ -212,12 +466,10 @@ def extract_and_load_orders(days_back=7):
             # Read once per run: every order of this store uses the same timezone.
             tz_name = get_merchant_timezone(cur, merchant_id)
 
-            while url:
-                # timeout so a stalled Shopify call cannot hang the job forever
-                # Retries 429 / 5xx / network errors; raises if they persist.
-                response = shopify_get(url, merchant_id)
-                data = response.json()
-                orders = data.get("orders", [])
+            while True:
+                # Retries 429 / 5xx / network errors / THROTTLED; raises if they persist.
+                connection = graphql_request(ORDERS_QUERY, variables, merchant_id).get("orders") or {}
+                orders = connection.get("nodes") or []
 
                 if not orders:
                     break
@@ -235,53 +487,9 @@ def extract_and_load_orders(days_back=7):
                         # may carry fewer details and must not overwrite them.
                         customer_rows.setdefault(customer_row[0], customer_row)
 
-                    # Guest checkouts arrive as "customer": null. order.get("customer", {})
-                    # would then return None (the key exists), so `or {}` normalizes both
-                    # "missing" and "null" to an empty dict and the sync never crashes.
                     # A guest order loads with customer_id = NULL (allowed by fact_orders).
-                    customer = order.get("customer") or {}
-                    customer_id = customer.get("id")
-                    # The merchant's local date, derived from the instant + the shop's
-                    # timezone (see local_date), not from the string's own offset.
-                    order_date = local_date(order["created_at"], tz_name)
-                    # Money as Decimal, never float: float stores 0.1 as
-                    # 0.1000000000000000055..., so sums and rounding drift by a cent.
-                    gross_sales = to_money(order.get("total_line_items_price"))
-                    discount_amount = to_money(order.get("total_discounts"))
-                    tax_amount = to_money(order.get("total_tax"))
-                    shipping_collected = to_money(
-                        ((order.get("total_shipping_price_set") or {}).get("shop_money") or {}).get("amount")
-                    )
-
-                    # Simple payment gateway estimation (2.9% + 0.30 standard Stripe/Shopify Pay rate),
-                    # rounded half-up to cents. With float, 15.00 * 0.029 + 0.30 = 0.735 is stored
-                    # as 0.73499999... and rounds to 0.73 instead of 0.74.
-                    total_price = to_money(order.get("total_price"))
-                    est_fee = (
-                        (total_price * GATEWAY_FEE_RATE + GATEWAY_FEE_FIXED).quantize(CENT, rounding=ROUND_HALF_UP)
-                        if total_price > 0 else Decimal("0.00")
-                    )
-
-                    # No "first order" flag here: Shopify's orders_count is the
-                    # customer's count TODAY, so it is wrong for any order loaded
-                    # after the customer ordered again. view_daily_summary works it
-                    # out from fact_orders (each customer's earliest order).
-
-                    order_records.append((
-                        order["id"],
-                        merchant_id,
-                        customer_id,
-                        order["created_at"],
-                        order_date,
-                        order["financial_status"],
-                        gross_sales,
-                        discount_amount,
-                        tax_amount,
-                        shipping_collected,
-                        est_fee,
-                    ))
-                    # Refunds come embedded in the order payload; each becomes its
-                    # own fact_refunds row dated on the refund day.
+                    order_records.append(order_record(order, merchant_id, tz_name))
+                    # Each refund becomes its own fact_refunds row dated on the refund day.
                     refund_rows.extend(refund_records(order, merchant_id, tz_name))
 
                 # 1. Customers first: the orders below reference them through the
@@ -292,7 +500,7 @@ def extract_and_load_orders(days_back=7):
                 # TODO(redact): REQUIRED before any customers/redact handler ships.
                 # This upsert writes every customer embedded in a fetched order, with
                 # no check. Because the sync re-fetches any order CHANGED in the
-                # window (updated_at_min), a customer we deleted comes back here as
+                # window (updated_at), a customer we deleted comes back here as
                 # soon as one of their old orders changes in Shopify (a tag, a
                 # fulfillment, a refund). The orders upsert below keeps such orders
                 # unlinked (empty customer_id stays empty), but this row is
@@ -374,14 +582,12 @@ def extract_and_load_orders(days_back=7):
                 pages_committed += 1
                 orders_committed += len(order_records)
 
-                # Handle Shopify cursor pagination
-                link_header = response.headers.get("Link")
-                url = None
-                if link_header:
-                    links = link_header.split(",")
-                    for link in links:
-                        if 'rel="next"' in link:
-                            url = link.split(";")[0].strip("<> ")
+                # Next page: GraphQL hands back a bookmark (endCursor) for where
+                # this page ended; sending it as "after" gets the next one.
+                info = connection.get("pageInfo") or {}
+                if not info.get("hasNextPage"):
+                    break
+                variables["after"] = info["endCursor"]
     except Exception:
         # Roll back the failing page (its customers, orders and refunds) so the
         # connection is not left in an aborted transaction. Earlier pages are

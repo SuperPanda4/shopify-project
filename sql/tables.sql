@@ -65,6 +65,9 @@ CREATE TABLE IF NOT EXISTS dim_products (
 --    (dim_merchants.timezone), derived from order_timestamp by the ETL.
 --    Refunds are NOT stored here: they live in fact_refunds, one row per
 --    refund, dated when the money went back (see section 7).
+--    order_id / customer_id: Shopify's numeric ids (GraphQL legacyResourceId,
+--    the same numbers the REST API used).
+--    Money columns are in the SHOP's currency (GraphQL shopMoney).
 --    customer_id: deleting a customer (Shopify customers/redact webhook) keeps
 --    the order and only clears the link (ON DELETE SET NULL (customer_id)).
 CREATE TABLE IF NOT EXISTS fact_orders (
@@ -73,8 +76,10 @@ CREATE TABLE IF NOT EXISTS fact_orders (
     customer_id         BIGINT,                 -- NULL = guest checkout or redacted customer
     order_timestamp     TIMESTAMPTZ NOT NULL,
     order_date          DATE NOT NULL,          -- shop-local date of order_timestamp
-    financial_status    VARCHAR(32),
-    gross_sales         NUMERIC(10, 2) NOT NULL,
+    financial_status    VARCHAR(32),            -- lowercase, e.g. 'paid', 'partially_refunded'
+                                                -- (GraphQL displayFinancialStatus, lowercased)
+    gross_sales         NUMERIC(10, 2) NOT NULL, -- price x quantity of all line items, before
+                                                -- discounts (sum of lineItems.originalTotalSet)
     discount_amount     NUMERIC(10, 2) DEFAULT 0.00,
     tax_amount          NUMERIC(10, 2) DEFAULT 0.00,
     shipping_collected  NUMERIC(10, 2) DEFAULT 0.00,
@@ -145,8 +150,9 @@ CREATE TABLE IF NOT EXISTS fact_ad_spend_daily (
 --    a refund issued in March for a January order must reduce MARCH, not
 --    silently rewrite January's already-reported net sales. Multiple partial
 --    refunds also each keep their own date and reason.
---    refund_amount = merchandise value refunded (Shopify: sum of
---    refund_line_items[].subtotal, after discounts, excluding tax). This is
+--    refund_amount = merchandise value refunded (Shopify GraphQL: sum of
+--    refundLineItems[].subtotalSet.shopMoney, after discounts, excluding
+--    tax). This is
 --    the amount net sales subtracts. Shipping refunds and manual order
 --    adjustments are not included yet (see docs/todo.md).
 CREATE TABLE IF NOT EXISTS fact_refunds (
