@@ -355,8 +355,16 @@ asked for; a list is priced at its maximum size). A store's bucket refills
 at 100 points per second on a standard plan, and one query may cost at most
 1,000. When the bucket is empty Shopify still answers HTTP 200 but the
 body says `THROTTLED`; `graphql_request()` then waits exactly long enough
-(e.g. needs 700, has 100, refills 100/s -> waits 6 s). Every page prints
-its real cost (`query cost ...`) so the page sizes can be tuned.
+(e.g. needs 700, has 100, refills 100/s -> waits 6 s). To avoid getting
+there at all, the sync checks BEFORE each request: it remembers the points
+left in the last answer and what each kind of request asked for last time,
+adds what has refilled since, and pauses only if THIS request will not fit
+(e.g. 300 left 2 s ago -> ~500 now; the next orders page asks 675 -> pauses
+1.75 s, while a refund query asking 304 goes at once). Shopify
+checks the full asked-for cost before running a query but gives back the
+unused part afterwards, so a list asked as `first: 100` that returns 2 items
+needs ~300 points free but uses only ~10. Every request prints its real
+cost (`query cost X (asked Y)`) so the page sizes can be tuned.
 
 **Field mapping** (REST name -> GraphQL name) is listed above
 `ORDERS_QUERY` in the code.

@@ -217,6 +217,55 @@ def _throttle_wait(body: dict, attempt: int) -> float:
         return float(2 ** attempt)
 
 
+# --- Pacing: wait BEFORE a request that would not fit ----------------------
+# Shopify: "regulate the rate of your requests". The sync mixes expensive
+# requests (a page of orders, ~675 points) with cheap ones (one refund's
+# items), so we remember:
+#   _bucket[merchant_id] = (points left, refill per second, bucket size, when)
+#                          from the last answer of that store;
+#   _asked_cost[query]   = what that kind of request asked for last time.
+# Before each request: points now = points left + refill x seconds since,
+# and wait only if THIS request asks for more than that.
+_bucket: dict = {}
+_asked_cost: dict = {}
+
+
+def _remember_cost(body: dict, query: str, merchant_id: int) -> None:
+    """Store the bucket state and this query's asked-for cost from an answer."""
+    cost = (body.get("extensions") or {}).get("cost") or {}
+    status = cost.get("throttleStatus") or {}
+    try:
+        _asked_cost[query] = float(cost["requestedQueryCost"])
+        _bucket[merchant_id] = (float(status["currentlyAvailable"]),
+                                float(status["restoreRate"]),
+                                float(status.get("maximumAvailable") or "inf"),
+                                time.monotonic())
+    except (KeyError, TypeError, ValueError):
+        pass  # numbers missing: keep what we knew, no pacing from this answer
+
+
+def _pace_wait(query: str, merchant_id: int) -> float:
+    """Seconds to wait before sending `query` so it fits in the bucket.
+
+    Example: 300 points were left 2 s ago, 100 refill per second -> ~500 now.
+    The next orders page asks 675 -> wait (675 - 500) / 100 = 1.75 s.
+    A refund query asking 304 -> fits, no wait. First request of a kind, or
+    nothing known about the store yet -> 0 (THROTTLED retry still covers it).
+    """
+    asked = _asked_cost.get(query)
+    state = _bucket.get(merchant_id)
+    if asked is None or state is None:
+        return 0.0
+    left, restore, maximum, at = state
+    if restore <= 0:
+        return 0.0
+    now_left = min(maximum, left + restore * (time.monotonic() - at))
+    missing = asked - now_left
+    if missing <= 0:
+        return 0.0
+    return min(missing / restore, MAX_RETRY_WAIT_SECONDS)
+
+
 def _is_throttled(body: dict) -> bool:
     return any((err.get("extensions") or {}).get("code") == "THROTTLED"
                for err in body.get("errors") or [])
@@ -237,6 +286,14 @@ def graphql_request(query: str, variables: dict, merchant_id: int) -> dict:
     back by the caller, and pages committed before it stay loaded.
     The access token travels in HEADERS and is never printed.
     """
+    # Slow down BEFORE the bucket runs dry, instead of waiting for Shopify
+    # to refuse this request with THROTTLED.
+    pause = _pace_wait(query, merchant_id)
+    if pause > 0:
+        print(f"[shopify] few points left for merchant {merchant_id}, "
+              f"pausing {pause:.1f}s before the next request")
+        time.sleep(pause)
+
     for attempt in range(MAX_ATTEMPTS):
         last_attempt = attempt == MAX_ATTEMPTS - 1
         response = None
@@ -266,6 +323,8 @@ def graphql_request(query: str, variables: dict, merchant_id: int) -> dict:
                     if "actualQueryCost" in cost:
                         print(f"[shopify] query cost {cost['actualQueryCost']} "
                               f"(asked {cost.get('requestedQueryCost')})")
+                    # Remember the bucket and this query's cost for pacing.
+                    _remember_cost(body, query, merchant_id)
                     return body["data"]
 
         print(f"[shopify] {problem} for merchant {merchant_id}, retrying in {wait:.0f}s "
@@ -465,6 +524,10 @@ def extract_and_load_orders(days_back=7):
         with conn.cursor() as cur:
             # Read once per run: every order of this store uses the same timezone.
             tz_name = get_merchant_timezone(cur, merchant_id)
+            # End the read's transaction now. Otherwise the connection sits
+            # "idle in transaction" through the first page's Shopify requests
+            # and pauses (up to a minute), which some databases cut off.
+            conn.commit()
 
             while True:
                 # Retries 429 / 5xx / network errors / THROTTLED; raises if they persist.

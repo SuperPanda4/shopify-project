@@ -400,7 +400,8 @@ def test_follows_end_cursor_through_all_pages():
     rows = _run(fake, conn=conn)["fact_orders"]
     assert [r[COL_ORDER_ID] for r in rows] == [1, 2, 3]
     assert [v["after"] for v in fake.order_requests] == [None, "1"]
-    assert conn.commit.call_count == 2
+    # 1 after the timezone read + 1 per page.
+    assert conn.commit.call_count == 3
 
 
 # --- Upsert SQL --------------------------------------------------------------
@@ -507,6 +508,94 @@ def test_throttled_on_every_attempt_fails():
         _graphql([_throttled()] * shopify.MAX_ATTEMPTS)
 
 
+@pytest.fixture(autouse=True)
+def _fresh_pacing_memory():
+    """Pacing remembers the bucket between requests (module-level), so every
+    test starts with an empty memory and leaves none behind."""
+    shopify._bucket.clear()
+    shopify._asked_cost.clear()
+    yield
+    shopify._bucket.clear()
+    shopify._asked_cost.clear()
+
+
+def _success_with_cost(requested, available, restore=100, maximum=1000):
+    """HTTP 200 success that also reports how many points are left."""
+    return _ok({"data": {"ok": True}, "extensions": {"cost": {
+        "requestedQueryCost": requested, "actualQueryCost": 50, "throttleStatus": {
+            "maximumAvailable": maximum, "currentlyAvailable": available,
+            "restoreRate": restore}}}})
+
+
+ORDERS_Q = "query OrdersChangedSince { orders }"
+REFUND_Q = "query RefundLineItems { refund }"
+
+
+def _paced(calls, clock):
+    """Send `calls` = [(query, response), ...] one after another with
+    time.monotonic returning the `clock` values in turn (2 per call: one
+    when pacing checks, one when the answer is remembered). Returns the
+    pauses taken, in order."""
+    with mock.patch.object(shopify.requests, "post", side_effect=[r for _, r in calls]), \
+         mock.patch.object(shopify.time, "monotonic", side_effect=clock), \
+         mock.patch.object(shopify.time, "sleep") as sleep:
+        for query, _ in calls:
+            shopify.graphql_request(query, {}, TEST_MERCHANT_ID)
+    return [c.args[0] for c in sleep.call_args_list]
+
+
+def test_first_request_never_pauses():
+    """Nothing is known about the store yet, so the first request goes at once
+    (if it does not fit, the THROTTLED retry still covers it)."""
+    assert _paced([(ORDERS_Q, _success_with_cost(675, 0))], clock=[0.0]) == []
+
+
+@pytest.mark.parametrize(
+    "seconds_later, expected_pauses",
+    [
+        # 300 left right after; next orders page asks 675 -> (675 - 300) / 100.
+        pytest.param(0.0, [3.75], id="right-away"),
+        # 2 s later ~500 have refilled back -> (675 - 500) / 100 = 1.75 s.
+        pytest.param(2.0, [1.75], id="after-refill"),
+        # 10 s later the bucket is full again -> no pause.
+        pytest.param(10.0, [], id="refilled"),
+    ],
+)
+def test_same_expensive_query_pauses_only_for_what_is_missing(seconds_later, expected_pauses):
+    calls = [(ORDERS_Q, _success_with_cost(675, 300)), (ORDERS_Q, _success_with_cost(675, 900))]
+    # monotonic: remember after call 1 at t=0, check before call 2, remember after it.
+    assert _paced(calls, clock=[0.0, seconds_later, seconds_later]) == expected_pauses
+
+
+def test_cheap_query_after_expensive_page_does_not_pause():
+    """The case the old after-the-answer pause got wrong: after an orders page
+    leaves 400 points, a refund query that asks 304 fits and goes at once,
+    while the next orders page (675) waits for the missing points."""
+    calls = [
+        (REFUND_Q, _success_with_cost(304, 1000)),   # learn the refund query's cost
+        (ORDERS_Q, _success_with_cost(675, 400)),    # first orders page: 400 left
+        (REFUND_Q, _success_with_cost(304, 390)),    # 304 <= 400: no pause
+        (ORDERS_Q, _success_with_cost(675, 900)),    # 675 > 390: pause 2.85 s
+    ]
+    clock = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    assert _paced(calls, clock) == [pytest.approx(2.85)]
+
+
+def test_pause_is_capped():
+    calls = [(ORDERS_Q, _success_with_cost(100_000, 0, maximum=200_000)),
+             (ORDERS_Q, _success_with_cost(100_000, 0, maximum=200_000))]
+    assert _paced(calls, clock=[0.0, 0.0, 0.0]) == [shopify.MAX_RETRY_WAIT_SECONDS]
+
+
+def test_answers_without_cost_numbers_never_pause():
+    """No cost info in the answers: nothing to pace on, carry on at once."""
+    with mock.patch.object(shopify.requests, "post", side_effect=[_http(200), _http(200)]), \
+         mock.patch.object(shopify.time, "sleep") as sleep:
+        shopify.graphql_request(ORDERS_Q, {}, TEST_MERCHANT_ID)
+        shopify.graphql_request(ORDERS_Q, {}, TEST_MERCHANT_ID)
+    sleep.assert_not_called()
+
+
 def test_other_graphql_errors_fail_at_once():
     """An error in our query (e.g. a misspelt field) comes back as HTTP 200 with
     an "errors" list. Retrying would not help, so it fails immediately."""
@@ -528,7 +617,8 @@ def test_failure_rolls_back_closes_and_reraises(capsys):
         _run(_FakeShopify([[_order(60)]]), conn=conn,
              execute_side_effect=RuntimeError("FK violation"))
     conn.rollback.assert_called_once()
-    conn.commit.assert_not_called()
+    # Only the timezone read was committed; the failing page was not.
+    assert conn.commit.call_count == 1
     conn.close.assert_called_once()
     assert "FAILED for merchant 42 after 0 committed page(s)" in capsys.readouterr().out
 
@@ -536,7 +626,8 @@ def test_failure_rolls_back_closes_and_reraises(capsys):
 def test_success_commits_and_closes_without_rollback(capsys):
     conn = mock.MagicMock()
     _run(_FakeShopify([[_order(70), _order(71)]]), conn=conn)
-    conn.commit.assert_called_once()
+    # 1 after the timezone read + 1 for the page.
+    assert conn.commit.call_count == 2
     conn.rollback.assert_not_called()
     conn.close.assert_called_once()
     assert "1 page(s), 2 orders" in capsys.readouterr().out
