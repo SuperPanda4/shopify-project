@@ -243,7 +243,8 @@ After launch, each becomes its own `V` file.
   `NOT NULL` with no default, like `currency` (rules.md §3, "No Silent
   Defaults").
 - [ ] **Missing loads.** Load line items, customers and products from
-  Shopify, and compute `cogs_total` and `shipping_cost`.
+  Shopify, and compute `cogs_total` and `shipping_cost` (see "Product and
+  shipping costs: plan" under Reporting: they change the dashboard's numbers).
 - [ ] **Money types.** Change `NUMERIC(10,2)` to `NUMERIC(14,4)`, and add a
   `currency` column on `fact_orders` (`fact_ad_spend_daily` has one).
 - [ ] **Sync state and run log.** Add `sync_state` (a watermark per merchant
@@ -402,6 +403,67 @@ decided yet. Discuss before starting the items below.
      double-counts a customer who ordered on two days.
   Once data volumes justify it, serve months from a materialized view (see
   "Rollups").
+- [ ] **Test that proves the metric math (launch blocker).** No test checks
+  that `view_daily_summary` and `view_customer_metrics` compute the formulas
+  in docs/metrics-for-merchants.md. On the TEST database only: insert a few
+  known orders, refunds and ad spend for two merchants, read both views, and
+  assert every column. Example: a 100 order on 10 Jan, refunded 30 on 5 Mar
+  -> January net sales 100, March -30; ad spend 200 and 4 new customers ->
+  CAC 50; a guest order counts in orders and guest_orders but not in
+  new_customers; merchant B's rows never change merchant A's numbers. If the
+  docs and the SQL ever disagree, this test fails.
+- [ ] **Merchant page: how we calculate your numbers.** Once the web-app
+  decision is made (see "Launch: app install"), show each number's meaning,
+  formula, example and what is included, left out or estimated, as a page
+  or an (i) tooltip next to the number. Draft: docs/metrics-for-merchants.md
+  (update it in the same PR as any change to a view's formula).
+- [ ] **Product and shipping costs: plan (changes the dashboard's numbers).**
+  Without them these metrics are wrong: Total COGS (shows 0), Gross Profit
+  and Gross Margin % (too high / 100%), Shipping Margin (all shipping fees
+  look like profit) and **Contribution Margin** (too high twice over; the
+  only one already in `view_daily_summary`, next to `total_cogs` = 0).
+  Later also profit-based LTV and LTV:CAC. Not affected: Net Sales, Gross
+  Sales, Orders, AOV, New Customers, Ad Spend, MER, CAC, revenue LTV,
+  Repeat / Refund / Discount Rate, Units per Order, Shipping Collected.
+  Deeper problem: every cost column defaults to 0 (`fact_orders.cogs_total`,
+  `fact_orders.shipping_cost`, `fact_order_items.unit_cogs`,
+  `dim_products.cogs`), so "unknown" looks like "free" (rules.md §3, No
+  Silent Defaults).
+  1. **Stop showing wrong numbers (do first).** Make those columns NULL =
+     unknown, following docs/database-sop.md. Add per-day coverage to the
+     view (`orders_with_product_cost`, `orders_with_shipping_cost`). Make
+     Contribution Margin (and gross margin) NULL unless every counted order
+     that day has both costs. *Decision:* blank, or a partial margin "based
+     on 82% of orders"? Start with blank. Cover both cases in the
+     metric-math test (above).
+  2. **Product costs.** Sync products/variants with `inventoryItem.unitCost`
+     into `dim_products` as a SEPARATE sync (check the scope: probably
+     `read_inventory`). Not in the order query: ~60 more points per order
+     would push a page over the 1,000 cap. Load order line items into
+     `fact_order_items` and COPY the cost at that moment into `unit_cogs`
+     (Shopify keeps only today's cost, so old months must not change after
+     a price change). `cogs_total` = sum(quantity x unit_cogs), NULL if any
+     line has no cost. Fallback: a cost % per product or for the store,
+     marked estimated. Orders loaded from history get today's cost, marked
+     approximate. *Decision:* when a refunded item goes back to stock, take
+     its cost back off COGS?
+  3. **Shipping costs.** Not in Shopify's order data. Sources by effort:
+     (a) merchant-entered rule first (e.g. 8 per order, 6% of value, per
+     country), works for every store; (b) Shopify Shipping label costs, if
+     the API exposes them (unverified); (c) carrier / 3PL connections
+     later. Store `shipping_cost_source` (rule / label / 3pl).
+  4. **Show it to merchants.** Coverage hints ("Product costs known for 82%
+     of orders. Add missing costs ->"), a label on each margin saying real
+     or estimated, and update docs/metrics-for-merchants.md in the same PR
+     as each step.
+- [ ] **Store visits for Conversion Rate.** Does not change any number shown
+  today; without it, Conversion Rate (orders / visits) simply cannot be
+  shown. Shopify gives daily sessions through ShopifyQL (`shopifyqlQuery`,
+  `FROM sessions`, needs the `read_reports` permission); GA4 is the
+  alternative. Add a daily table per merchant (e.g.
+  `fact_sessions_daily (merchant_id, session_date, sessions)`, FK to
+  `dim_merchants` ON DELETE CASCADE), load it with the order sync, and add
+  the rate to the view.
 
 ---
 
