@@ -127,16 +127,22 @@ class _FakeShopify:
     pages:            list of order lists, one per page of OrdersChangedSince
     refund_lines:     {refund gid: [subtotal, ...]} for RefundLineItems
     more_line_items:  {order gid: [amount, ...]} for OrderLineItems
+    all_refunds:      {order gid: [refund, ...]} for OrderRefunds
     """
 
-    def __init__(self, pages, refund_lines=None, more_line_items=None):
+    def __init__(self, pages, refund_lines=None, more_line_items=None, all_refunds=None):
         self.pages = pages
         self.refund_lines = refund_lines or {}
         self.more_line_items = more_line_items or {}
+        self.all_refunds = all_refunds or {}
         self.order_requests = []     # variables of every OrdersChangedSince call
+        self.refund_list_requests = []   # order gids sent to OrderRefunds
 
     def __call__(self, url, headers=None, json=None, timeout=None):
         query, variables = json["query"], json["variables"]
+        if "OrderRefunds" in query:
+            self.refund_list_requests.append(variables["id"])
+            return _ok({"data": {"order": {"refunds": self.all_refunds[variables["id"]]}}})
         if "OrdersChangedSince" in query:
             self.order_requests.append(dict(variables))
             index = int(variables["after"] or 0)          # cursor = page number
@@ -294,6 +300,22 @@ def test_refunds_become_fact_refunds_rows():
     assert [r[REF_DATE].isoformat() for r in refunds] == ["2026-02-02", "2026-03-05"]
     assert [r[REF_AMOUNT] for r in refunds] == [Decimal("10.00"), Decimal("30.00")]
     assert [r[REF_NOTE] for r in refunds] == ["damaged", None]
+
+
+def test_full_refund_list_fetches_all_refunds_of_that_order():
+    """An order whose page list is full (10 refunds) may have more: all of them
+    are fetched for that one order, so refunds 11 and 12 are not lost.
+    An order with fewer refunds never triggers the extra request."""
+    all_twelve = [_refund(600 + i, "2026-02-02T10:00:00Z") for i in range(12)]
+    busy = _order(40, refunds=all_twelve[:shopify.MAX_REFUNDS_PER_ORDER])
+    calm = _order(41, refunds=[_refund(700, "2026-02-02T10:00:00Z")])
+    fake = _FakeShopify([[busy, calm]], all_refunds={busy["id"]: all_twelve})
+
+    refunds = _run(fake)["fact_refunds"]
+
+    assert fake.refund_list_requests == [busy["id"]]
+    assert [r[REF_REFUND_ID] for r in refunds if r[REF_ORDER_ID] == 40] == list(range(600, 612))
+    assert [r[REF_REFUND_ID] for r in refunds if r[REF_ORDER_ID] == 41] == [700]
 
 
 def test_order_without_refunds_writes_no_refund_rows():

@@ -63,10 +63,13 @@ GATEWAY_FEE_FIXED = Decimal("0.30")
 # dev store and tune these with real numbers.
 ORDERS_PER_PAGE = 8
 LINE_ITEMS_PER_ORDER = 20
-# Refunds are a plain list (no "next page"), so we ask for up to this many and
-# warn if an order reaches it (it may have more that were cut off). Orders
-# with more than 10 refunds are rare.
+# Refunds are a plain list (no "next page"). Each page asks for up to this
+# many per order (cheap, and almost every order has 0 to 2). An order that
+# fills all of them may have more, so refund_records asks again for that ONE
+# order with room for ALL_REFUNDS_PER_ORDER (query 4). Raising this number
+# instead would make every page dearer for a case almost no order hits.
 MAX_REFUNDS_PER_ORDER = 10
+ALL_REFUNDS_PER_ORDER = 250
 
 # Query 1: one page of orders changed since a moment, with everything a row
 # needs. Line items come only partly (first LINE_ITEMS_PER_ORDER); query 2
@@ -133,6 +136,18 @@ query RefundLineItems($id: ID!, $after: String) {
   }
 }
 """
+
+
+# Query 4: ALL refunds of ONE order, used only when query 1 came back with a
+# full refunds list (MAX_REFUNDS_PER_ORDER), so refunds after the 10th are not
+# lost. ~250 points, and it runs almost never.
+ORDER_REFUNDS_QUERY = """
+query OrderRefunds($id: ID!) {
+  order(id: $id) {
+    refunds(first: %d) { id legacyResourceId createdAt note }
+  }
+}
+""" % ALL_REFUNDS_PER_ORDER
 
 
 def to_money(value) -> Decimal:
@@ -330,8 +345,14 @@ def refund_records(order: dict, merchant_id: int, tz_name: str) -> list:
     """
     refunds = order.get("refunds") or []
     if len(refunds) >= MAX_REFUNDS_PER_ORDER:
-        print(f"[shopify] WARNING order {order.get('legacyResourceId')} has "
-              f"{len(refunds)}+ refunds; only the first {MAX_REFUNDS_PER_ORDER} are loaded.")
+        # The page's list is full, so there may be more: fetch them all for
+        # this one order. Example: 12 refunds -> the page shows 10, this
+        # returns all 12.
+        data = graphql_request(ORDER_REFUNDS_QUERY, {"id": order["id"]}, merchant_id)
+        refunds = (data.get("order") or {}).get("refunds") or refunds
+        if len(refunds) >= ALL_REFUNDS_PER_ORDER:
+            print(f"[shopify] WARNING order {order.get('legacyResourceId')} has "
+                  f"{len(refunds)}+ refunds; only the first {ALL_REFUNDS_PER_ORDER} are loaded.")
     records = []
     for refund in refunds:
         first_page = (graphql_request(REFUND_LINE_ITEMS_QUERY, {"id": refund["id"], "after": None},
