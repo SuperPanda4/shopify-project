@@ -587,6 +587,13 @@ def test_pause_is_capped():
     assert _paced(calls, clock=[0.0, 0.0, 0.0]) == [shopify.MAX_RETRY_WAIT_SECONDS]
 
 
+def test_request_bigger_than_bucket_does_not_wait():
+    """Asks 1,500 but the bucket only holds 1,000: it can never fit, so no
+    60 s wait before Shopify's error."""
+    calls = [(ORDERS_Q, _success_with_cost(1500, 0)), (ORDERS_Q, _success_with_cost(1500, 0))]
+    assert _paced(calls, clock=[0.0, 0.0, 0.0]) == []
+
+
 def test_answers_without_cost_numbers_never_pause():
     """No cost info in the answers: nothing to pace on, carry on at once."""
     with mock.patch.object(shopify.requests, "post", side_effect=[_http(200), _http(200)]), \
