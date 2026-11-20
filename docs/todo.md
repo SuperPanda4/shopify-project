@@ -429,13 +429,15 @@ decided yet. Discuss before starting the items below.
   `fact_orders.shipping_cost`, `fact_order_items.unit_cogs`,
   `dim_products.cogs`), so "unknown" looks like "free" (rules.md §3, No
   Silent Defaults).
-  1. **Stop showing wrong numbers (do first).** Make those columns NULL =
-     unknown, following docs/database-sop.md. Add per-day coverage to the
-     view (`orders_with_product_cost`, `orders_with_shipping_cost`). Make
-     Contribution Margin (and gross margin) NULL unless every counted order
-     that day has both costs. *Decision:* blank, or a partial margin "based
-     on 82% of orders"? Start with blank. Cover both cases in the
-     metric-math test (above).
+  1. ~~**Stop showing wrong numbers (do first).**~~ **Done:** the four cost
+     columns have no DEFAULT 0 any more (NULL = unknown), and
+     `view_daily_summary` has `orders_with_product_cost` /
+     `orders_with_shipping_cost` and returns `total_cogs` and
+     `contribution_margin` as NULL unless every
+     counted order that day has the cost. Still open: cover both cases
+     (complete day, one cost missing) in the metric-math test (above), and
+     *decision:* keep blank, or later show a partial margin "based on 82%
+     of orders"?
   2. **Product costs.** Sync products/variants with `inventoryItem.unitCost`
      into `dim_products` as a SEPARATE sync (check the scope: probably
      `read_inventory`). Not in the order query: ~60 more points per order

@@ -55,7 +55,8 @@ CREATE TABLE IF NOT EXISTS dim_products (
     title               VARCHAR(255) NOT NULL,
     sku                 VARCHAR(100),
     retail_price        NUMERIC(10, 2) NOT NULL,
-    cogs                NUMERIC(10, 2) DEFAULT 0.00,
+    cogs                NUMERIC(10, 2),         -- NULL = cost not known yet (never 0 by default:
+                                                -- 0 would mean "free", rules.md No Silent Defaults)
     updated_at          TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (merchant_id, variant_id)
 );
@@ -83,8 +84,12 @@ CREATE TABLE IF NOT EXISTS fact_orders (
     discount_amount     NUMERIC(10, 2) DEFAULT 0.00,
     tax_amount          NUMERIC(10, 2) DEFAULT 0.00,
     shipping_collected  NUMERIC(10, 2) DEFAULT 0.00,
-    shipping_cost       NUMERIC(10, 2) DEFAULT 0.00,
-    cogs_total          NUMERIC(10, 2) DEFAULT 0.00,
+    -- Costs: NULL = not known yet (not loaded, or not entered by the merchant).
+    -- No DEFAULT 0: an unknown cost must not look like a free one
+    -- (rules.md No Silent Defaults). view_daily_summary leaves the margin
+    -- blank on a day where any counted order has an unknown cost.
+    shipping_cost       NUMERIC(10, 2),
+    cogs_total          NUMERIC(10, 2),         -- NULL if any line item's unit_cogs is unknown
     gateway_fee_est     NUMERIC(10, 2) DEFAULT 0.00,
     -- No is_first_order column: "is this the customer's first order?" is
     -- worked out from this table in view_daily_summary (earliest order per
@@ -106,7 +111,7 @@ CREATE TABLE IF NOT EXISTS fact_order_items (
     variant_id          BIGINT,                 -- NULL = custom item or product no longer in dim_products
     quantity            INT NOT NULL,
     unit_price          NUMERIC(10, 2) NOT NULL,
-    unit_cogs           NUMERIC(10, 2) DEFAULT 0.00,
+    unit_cogs           NUMERIC(10, 2),         -- cost at order time; NULL = not known
     line_discount       NUMERIC(10, 2) DEFAULT 0.00,
     line_total_net      NUMERIC(10, 2) NOT NULL,
     PRIMARY KEY (merchant_id, line_item_id),

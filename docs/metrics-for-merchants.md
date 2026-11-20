@@ -99,11 +99,11 @@ What's left from sales after every cost that grows with each order.
 *Not available yet:* we show this once your product costs and shipping costs
 are loaded. Without them, the number would look better than reality.
 
-> Internal: today `cogs_total` and `shipping_cost` are not loaded, so the
-> view subtracts 0 for products and counts all shipping charged as profit.
-> Hide the number (or label it "estimate, excludes product and shipping
-> costs") until both are loaded. See docs/todo.md "Product and shipping
-> costs: plan".
+> Internal: `cogs_total` and `shipping_cost` are not loaded yet, so they are
+> NULL (unknown) and `view_daily_summary` returns `contribution_margin` and
+> `total_cogs` as NULL for any day where a counted order lacks a cost.
+> `orders_with_product_cost` / `orders_with_shipping_cost` give the coverage
+> to show next to it. See docs/todo.md "Product and shipping costs: plan".
 
 ### Customer Spend (lifetime)
 
