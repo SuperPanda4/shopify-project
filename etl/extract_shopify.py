@@ -217,6 +217,26 @@ def _throttle_wait(body: dict, attempt: int) -> float:
         return float(2 ** attempt)
 
 
+def _pace_wait(body: dict) -> float:
+    """Seconds to pause after a SUCCESSFUL answer so the next request does not
+    get THROTTLED (Shopify: "regulate the rate of your requests").
+
+    Assumes the next request costs about as much as this one (the next page
+    of the same query). Example: this query asked 675 points, 300 are left,
+    100 refill per second -> wait (675 - 300) / 100 = 3.75 s before asking
+    again. Enough points left, or numbers missing -> 0 (no pause).
+    """
+    cost = (body.get("extensions") or {}).get("cost") or {}
+    status = cost.get("throttleStatus") or {}
+    try:
+        missing = float(cost["requestedQueryCost"]) - float(status["currentlyAvailable"])
+        if missing <= 0:
+            return 0.0
+        return min(missing / float(status["restoreRate"]), MAX_RETRY_WAIT_SECONDS)
+    except (KeyError, TypeError, ValueError, ZeroDivisionError):
+        return 0.0
+
+
 def _is_throttled(body: dict) -> bool:
     return any((err.get("extensions") or {}).get("code") == "THROTTLED"
                for err in body.get("errors") or [])
@@ -266,6 +286,13 @@ def graphql_request(query: str, variables: dict, merchant_id: int) -> dict:
                     if "actualQueryCost" in cost:
                         print(f"[shopify] query cost {cost['actualQueryCost']} "
                               f"(asked {cost.get('requestedQueryCost')})")
+                    # Slow down BEFORE the bucket runs dry, instead of waiting
+                    # for Shopify to refuse the next request.
+                    pause = _pace_wait(body)
+                    if pause > 0:
+                        print(f"[shopify] few points left for merchant {merchant_id}, "
+                              f"pausing {pause:.1f}s before the next request")
+                        time.sleep(pause)
                     return body["data"]
 
         print(f"[shopify] {problem} for merchant {merchant_id}, retrying in {wait:.0f}s "

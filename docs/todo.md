@@ -183,6 +183,34 @@ After launch, each becomes its own `V` file.
   - Tip: Shopify's Dev MCP server (docs search and GraphQL query validation
     for AI agents, no account needed) helps here:
     `claude mcp add --transport stdio shopify-dev-mcp -- npx -y @shopify/dev-mcp@latest`
+- [ ] **Shopify API limits: check the sync against them** (reviewed
+  2026-11-20 from Shopify's "API limits" page; rate limits handled first).
+  - **Input arrays max 250 items.** Not affected today: the sync sends no
+    list inputs, only single values (a cursor, a search text, page sizes of
+    8 / 20 / 100). Recheck if we ever look up many records by id in one
+    request (e.g. `nodes(ids: [...])`): split the ids into groups of 250.
+  - **Paging stops at 25,000 objects.** A daily 7-day sync is far below it,
+    but a first full load of a big store (e.g. 2 years of orders) could
+    reach it. Read https://shopify.dev/docs/api/usage/pagination-graphql#pagination-limits
+    to see what Shopify returns at the cap, then make the sync notice it
+    instead of stopping silently. Example: 40,000 orders changed in the
+    window -> paging ends around 25,000 and the rest never load. Fix by
+    splitting the window into smaller date ranges, or with bulk operations
+    (below).
+  - **Idempotency keys.** Not needed today: they are for requests that
+    CHANGE things in Shopify (payments, billing, inventory), and the sync
+    only reads. A failed run is already safe to repeat on our side: each
+    page commits on its own and every insert is an upsert. Recheck if the
+    app ever writes to Shopify, e.g. app billing charges.
+  - **Bulk operations for big loads.** Use a bulk query for the first
+    history load at install (and any long backfill): Shopify runs the whole
+    query itself, with no 1,000-point or rate limit, and returns one file to
+    download. Keep the normal paged query for the small daily sync. Needs:
+    "Bulk queries" enabled for the app in the Dev Dashboard (it switches off
+    again after 31 days unused), `read_all_orders` for more than 60 days, and
+    code to start the job, wait for it, then load the JSONL file. API
+    2026-01+ allows up to five bulk queries per store at once.
+    https://shopify.dev/docs/apps/build/apis/graphql-admin/bulk-operations/queries
 - [ ] **Tenant-first indexes** (agreed). Replace `idx_orders_date` and
   `idx_spend_date` with `(merchant_id, order_date)` and
   `(merchant_id, spend_date)`. Add `(merchant_id, order_id)` on

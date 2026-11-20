@@ -507,6 +507,43 @@ def test_throttled_on_every_attempt_fails():
         _graphql([_throttled()] * shopify.MAX_ATTEMPTS)
 
 
+def _success_with_cost(requested, available, restore=100):
+    """HTTP 200 success that also reports how many points are left."""
+    return _ok({"data": {"ok": True}, "extensions": {"cost": {
+        "requestedQueryCost": requested, "actualQueryCost": 50, "throttleStatus": {
+            "maximumAvailable": 1000, "currentlyAvailable": available,
+            "restoreRate": restore}}}})
+
+
+@pytest.mark.parametrize(
+    "requested, available, expected_pause",
+    [
+        # Enough left for another request like this one: no pause.
+        pytest.param(675, 900, None, id="enough-points"),
+        # 675 needed, 300 left, 100/s refill -> (675 - 300) / 100 = 3.75 s.
+        pytest.param(675, 300, 3.75, id="few-points-pause"),
+        # A huge gap is capped like every other wait.
+        pytest.param(100_000, 0, shopify.MAX_RETRY_WAIT_SECONDS, id="pause-capped"),
+    ],
+)
+def test_success_pauses_when_few_points_are_left(requested, available, expected_pause):
+    """After a SUCCESS, the sync pauses just long enough for the next request
+    to fit, instead of waiting for Shopify to answer THROTTLED."""
+    result, post, sleep = _graphql([_success_with_cost(requested, available)])
+    assert result == {"ok": True}
+    assert post.call_count == 1
+    if expected_pause is None:
+        sleep.assert_not_called()
+    else:
+        sleep.assert_called_once_with(expected_pause)
+
+
+def test_success_without_cost_numbers_does_not_pause():
+    """No cost info in the answer (e.g. an older reply shape): carry on at once."""
+    _, _, sleep = _graphql([_http(200)])
+    sleep.assert_not_called()
+
+
 def test_other_graphql_errors_fail_at_once():
     """An error in our query (e.g. a misspelt field) comes back as HTTP 200 with
     an "errors" list. Retrying would not help, so it fails immediately."""
