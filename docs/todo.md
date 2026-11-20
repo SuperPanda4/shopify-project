@@ -483,6 +483,20 @@ decided yet. Discuss before starting the items below.
      platform for spend per hour instead of per day, and place each hour on
      the store's day ourselves. Costs about 24x more rows and API calls, and
      each extractor needs its own change.
+- [ ] **Customer profile merges (check on a dev store).** A merchant can
+  merge two customer profiles (admin "Merge customer", or the
+  `customerMerge` mutation). Shopify moves the orders to the surviving
+  profile and the other profile is gone; this cannot be undone. Our data
+  would keep the older orders under the vanished `customer_id`, so that
+  person still counts as two customers (two "new customers", split lifetime
+  spend) until those orders are loaded again. On a dev store: create two
+  profiles with orders, merge them, then check (a) whether those orders'
+  `updatedAt` changes, so our "orders changed since" sync reloads them
+  with the new `customer_id`; (b) whether a merge webhook exists that we
+  could subscribe to. Then decide: reload the merged customer's orders and
+  delete the vanished `dim_customers` row (test DB first; rules.md section
+  1). Not covered on purpose: one person using two different emails gets two
+  profiles in Shopify too, so nobody can tell; the merchant page says so.
 
 ---
 

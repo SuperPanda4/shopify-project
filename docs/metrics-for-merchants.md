@@ -56,6 +56,14 @@ tell whether that person bought before. We show how many guest orders there
 were next to this number. If your store has more history than we've loaded,
 someone who bought before that history may count as new once.
 
+We recognise a returning customer by their Shopify customer profile, which
+Shopify links by email address. Someone who buys again with a **different
+email address** gets a second profile, so they count as new a second time.
+
+> Internal: guest = order with no customer profile at all (Shopify creates a
+> profile for guest checkouts that give an email). Merged profiles: see
+> docs/todo.md "Customer profile merges".
+
 ### Ad Spend
 
 Everything spent on ads across Meta, Google and TikTok that day.
