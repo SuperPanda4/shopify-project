@@ -464,6 +464,23 @@ decided yet. Discuss before starting the items below.
   `fact_sessions_daily (merchant_id, session_date, sessions)`, FK to
   `dim_merchants` ON DELETE CASCADE), load it with the order sync, and add
   the rate to the view.
+- [ ] **Ad spend days: line up with the store's time zone.** Orders and
+  refunds are placed on the store's day (we read the store's time zone).
+  Ad spend is not: Meta (`date_start`), TikTok (`stat_time_day`) and Google
+  Ads (`segments.date`) send one total per day, cut at midnight in the
+  *ad account's* time zone. Converting to UTC can't fix this, because the
+  day is already summed. *Example:* store in Athens, Meta account in New
+  York (7 h behind): spend at 02:00 Athens on 11 March lands on Meta's
+  10 March, so the daily MER and CAC mix two different days. Steps:
+  1. **Detect.** Save each ad account's time zone when it is connected (new
+     column on the ad account / connection row). When it differs from the
+     store's, show a note on the dashboard ("Your Meta account uses New York
+     time, so daily ad figures are shifted by 7 hours"). Monthly totals are
+     barely affected; daily figures are.
+  2. **Fix (only if step 1 shows real merchants with a mismatch).** Ask each
+     platform for spend per hour instead of per day, and place each hour on
+     the store's day ourselves. Costs about 24x more rows and API calls, and
+     each extractor needs its own change.
 
 ---
 

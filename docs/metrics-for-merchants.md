@@ -6,7 +6,11 @@
 > view's formula changes, update this page in the same PR. Internal notes are
 > in blockquotes like this one and are not shown to merchants.
 
-*All amounts are in your store's currency. Days follow your store's time zone, as set in Shopify.*
+*All amounts are in your store's currency. Days follow your store's time zone, as set in Shopify. Ad spend uses each ad account's own day, which can differ if the account is set to another time zone.*
+
+> Internal: ad platforms send spend per day, already cut at midnight in the
+> ad account's time zone, so it can't be converted afterwards. See
+> docs/todo.md "Ad spend days: line up with the store's time zone".
 
 ## Which orders count
 
