@@ -227,6 +227,9 @@ def _throttle_wait(body: dict, attempt: int) -> float:
 # Before each request: points now = points left + refill x seconds since,
 # and wait only if THIS request asks for more than that.
 _bucket: dict = {}
+# Keyed by query text: valid while each query's page-size variables (first,
+# lineItemsFirst) are constants. If page sizes ever change per call, key by
+# query + sizes instead, or the remembered cost goes stale.
 _asked_cost: dict = {}
 
 
@@ -257,7 +260,9 @@ def _pace_wait(query: str, merchant_id: int) -> float:
     if asked is None or state is None:
         return 0.0
     left, restore, maximum, at = state
-    if restore <= 0:
+    # A request bigger than the whole bucket can never fit: waiting would
+    # only delay Shopify's error, so send it and let that error come back.
+    if restore <= 0 or asked > maximum:
         return 0.0
     now_left = min(maximum, left + restore * (time.monotonic() - at))
     missing = asked - now_left
