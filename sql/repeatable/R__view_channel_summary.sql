@@ -207,9 +207,11 @@ CREATE VIEW view_channel_summary AS
     -- CTR = clicks / impressions (share of people who saw the ad and clicked).
     CASE WHEN COALESCE(a.impressions, 0) > 0
          THEN round(a.clicks::numeric / a.impressions, 4) END   AS ctr,
-    -- CPC = spend / clicks.
-    CASE WHEN COALESCE(a.clicks, 0) > 0
-         THEN round(COALESCE(a.ad_spend, 0.00) / a.clicks, 2) END AS cpc,
+    -- CPC = spend / clicks. a.ad_spend is NULL when there is no spend in the
+    -- shop's currency (none at all, or only foreign spend): then every money
+    -- ratio is NULL, never a fake 0.00 that reads as "free".
+    CASE WHEN COALESCE(a.clicks, 0) > 0 AND a.ad_spend IS NOT NULL
+         THEN round(a.ad_spend / a.clicks, 2) END               AS cpc,
     COALESCE(a.platform_conversions, 0)                         AS platform_conversions,
     COALESCE(a.platform_revenue, 0.00)                          AS platform_revenue,
     -- Platform ROAS = the revenue the platform CLAIMS / spend.
@@ -222,13 +224,15 @@ CREATE VIEW view_channel_summary AS
     -- minus that day's refunds of this channel's orders.
     COALESCE(o.order_sales, 0.00) - COALESCE(r.refunds, 0.00)   AS net_sales,
     COALESCE(r.refunds, 0.00)                                   AS refunds,
-    -- 3. Ratios combining both (NULL when the divisor is 0).
+    -- 3. Ratios combining both. NULL when the divisor is 0 or there is no
+    -- shop-currency spend (Other / Unknown have none: their orders are not
+    -- "free", they just have no ad cost we know).
     -- Cost per order = spend / orders credited to this channel.
-    CASE WHEN COALESCE(o.orders, 0) > 0
-         THEN round(COALESCE(a.ad_spend, 0.00) / o.orders, 2) END AS cost_per_order,
+    CASE WHEN COALESCE(o.orders, 0) > 0 AND a.ad_spend IS NOT NULL
+         THEN round(a.ad_spend / o.orders, 2) END               AS cost_per_order,
     -- CAC = spend / new customers credited to this channel.
-    CASE WHEN COALESCE(o.new_customers, 0) > 0
-         THEN round(COALESCE(a.ad_spend, 0.00) / o.new_customers, 2) END AS cac,
+    CASE WHEN COALESCE(o.new_customers, 0) > 0 AND a.ad_spend IS NOT NULL
+         THEN round(a.ad_spend / o.new_customers, 2) END        AS cac,
     -- ROAS = net sales credited to this channel / spend.
     CASE WHEN COALESCE(a.ad_spend, 0) > 0
          THEN round((COALESCE(o.order_sales, 0.00) - COALESCE(r.refunds, 0.00))
