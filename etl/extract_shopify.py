@@ -19,6 +19,7 @@ import requests
 from decimal import ROUND_HALF_UP, Decimal
 from psycopg2.extras import execute_values
 from datetime import date, datetime, timedelta, timezone
+from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 
 # Shared helpers: DB connection from DATABASE_URL, tenant id from MERCHANT_ID.
@@ -55,8 +56,9 @@ GATEWAY_FEE_FIXED = Decimal("0.30")
 #   customer + defaultAddress                            =  2
 #   lineItems: ~2 + pageInfo 1 + 20 items x 3            = 63
 #   refunds: 10 x 1                                      = 10
-#   total                                                ~ 84
-# 8 orders x 84 + ~3 for the orders list ~= 675 of the 1,000 cap.
+#   customerJourneySummary 1 + 2 visits x (1 + utm 1)    =  5
+#   total                                                ~ 89
+# 8 orders x 89 + ~3 for the orders list ~= 715 of the 1,000 cap.
 # Too far over the cap and Shopify rejects EVERY page (not retried), so keep
 # this headroom: re-add the numbers when adding a field or raising a size.
 # The real cost of every page is printed (extensions.cost): check it on the
@@ -87,6 +89,9 @@ ALL_REFUNDS_PER_ORDER = 250
 #   customer (null for guests)  -> customer (null for guests)
 #   default_address.country_code-> defaultAddress.countryCodeV2
 #   refunds[]                   -> refunds (amounts via query 3)
+#   (new, no REST field)        -> customerJourneySummary: first / last visit
+#                                  before the order (source, UTM tags, landing
+#                                  page). Needs read_orders, already granted.
 # Every ...Set field holds shopMoney (shop currency) and presentmentMoney (the
 # buyer's currency). We always read shopMoney, as REST's plain fields did.
 ORDERS_QUERY = """
@@ -108,6 +113,11 @@ query OrdersChangedSince($first: Int!, $after: String, $query: String!, $lineIte
         nodes { originalTotalSet { shopMoney { amount } } }
       }
       refunds(first: %d) { id legacyResourceId createdAt note }
+      customerJourneySummary {
+        ready
+        firstVisit { source landingPage utmParameters { source medium campaign } }
+        lastVisit { source landingPage utmParameters { source medium campaign } }
+      }
     }
   }
 }
@@ -462,6 +472,70 @@ def customer_record(order: dict, merchant_id: int):
     )
 
 
+# --- Where the buyer came from (customerJourneySummary) ----------------------
+# Ad click ids that ad platforms add to the link a buyer clicks, checked in
+# this order. Only the parameter NAME is stored (never its value or the URL):
+# it is enough to say "this visit came from a Google / TikTok ad click".
+# fbclid is stored too, but Facebook adds it to unpaid post links as well, so
+# view_channel_summary does not treat it alone as proof of a Meta ad.
+AD_CLICK_PARAMS = ("gclid", "gbraid", "wbraid", "ttclid", "fbclid")
+# Longest text kept per visit field (the columns are VARCHAR(255)). UTM tags
+# are free text typed by the merchant, so a long one is cut, not rejected.
+VISIT_TEXT_MAX = 255
+
+
+def ad_click_id(landing_page):
+    """Name of the first ad click id in a landing page URL, or None.
+    Example: "https://shop.com/p/x?gclid=abc&utm_source=google" -> "gclid"."""
+    if not landing_page:
+        return None
+    params = parse_qs(urlsplit(landing_page).query)
+    for name in AD_CLICK_PARAMS:
+        if params.get(name):
+            return name
+    return None
+
+
+def _visit_text(value):
+    """A visit text value, trimmed and cut to VISIT_TEXT_MAX; '' -> None."""
+    if value is None:
+        return None
+    value = str(value).strip()
+    return value[:VISIT_TEXT_MAX] or None
+
+
+def _visit_fields(visit) -> tuple:
+    """(source, utm_source, utm_medium, utm_campaign, ad_click) of one visit;
+    all None when there is no visit."""
+    if not visit:
+        return (None, None, None, None, None)
+    utm = visit.get("utmParameters") or {}
+    return (
+        _visit_text(visit.get("source")),
+        _visit_text(utm.get("source")),
+        _visit_text(utm.get("medium")),
+        _visit_text(utm.get("campaign")),
+        ad_click_id(visit.get("landingPage")),
+    )
+
+
+def attribution_fields(order: dict) -> tuple:
+    """First visit (5) + last visit (5) + ready (1) for fact_orders.
+    No journey at all (POS, draft or API orders) -> all None.
+    ready False -> Shopify has not finished the visit data yet; the order is
+    read again on every sync while it is in the updated-in-the-last-7-days
+    window, so a later run fills it in."""
+    journey = order.get("customerJourneySummary")
+    if not journey:
+        return (None,) * 11
+    ready = journey.get("ready")
+    return (
+        *_visit_fields(journey.get("firstVisit")),
+        *_visit_fields(journey.get("lastVisit")),
+        bool(ready) if ready is not None else None,
+    )
+
+
 def order_record(order: dict, merchant_id: int, tz_name: str) -> tuple:
     """fact_orders row for one GraphQL order (column order = the INSERT below)."""
     customer = order.get("customer") or {}
@@ -496,6 +570,8 @@ def order_record(order: dict, merchant_id: int, tz_name: str) -> tuple:
         money(order.get("totalTaxSet")),
         money(order.get("totalShippingPriceSet")),
         est_fee,
+        # 11 columns: first_visit_* (5), last_visit_* (5), attribution_ready.
+        *attribution_fields(order),
     )
 
 
@@ -609,13 +685,24 @@ def extract_and_load_orders(days_back=7):
                 #                         freshly inserted orders coming back.
                 #   shipping_collected    shipping edited
                 #   gateway_fee_est       estimated from total_price, which can change
+                #   first_/last_visit_*,  replaced only by READY visit data, or
+                #   attribution_ready     while we have none ready yet. So a
+                #                         later "not ready" or empty answer never
+                #                         wipes visit data we already have, and the
+                #                         11 columns always come from ONE answer
+                #                         (never a mix of two).
                 # NOT updated on purpose: order_timestamp / order_date (fixed once
                 # placed).
                 upsert_query = """
                 INSERT INTO fact_orders (
                     order_id, merchant_id, customer_id, order_timestamp, order_date,
                     financial_status, gross_sales, discount_amount,
-                    tax_amount, shipping_collected, gateway_fee_est
+                    tax_amount, shipping_collected, gateway_fee_est,
+                    first_visit_source, first_visit_utm_source, first_visit_utm_medium,
+                    first_visit_utm_campaign, first_visit_ad_click,
+                    last_visit_source, last_visit_utm_source, last_visit_utm_medium,
+                    last_visit_utm_campaign, last_visit_ad_click,
+                    attribution_ready
                 ) VALUES %s
                 ON CONFLICT (merchant_id, order_id) DO UPDATE SET
                     customer_id = CASE
@@ -627,7 +714,19 @@ def extract_and_load_orders(days_back=7):
                     discount_amount = EXCLUDED.discount_amount,
                     tax_amount = EXCLUDED.tax_amount,
                     shipping_collected = EXCLUDED.shipping_collected,
-                    gateway_fee_est = EXCLUDED.gateway_fee_est;
+                    gateway_fee_est = EXCLUDED.gateway_fee_est,
+                    -- Take the new visit data if it is ready, or if ours is not.
+                    first_visit_source = CASE WHEN EXCLUDED.attribution_ready IS TRUE OR fact_orders.attribution_ready IS NOT TRUE THEN EXCLUDED.first_visit_source ELSE fact_orders.first_visit_source END,
+                    first_visit_utm_source = CASE WHEN EXCLUDED.attribution_ready IS TRUE OR fact_orders.attribution_ready IS NOT TRUE THEN EXCLUDED.first_visit_utm_source ELSE fact_orders.first_visit_utm_source END,
+                    first_visit_utm_medium = CASE WHEN EXCLUDED.attribution_ready IS TRUE OR fact_orders.attribution_ready IS NOT TRUE THEN EXCLUDED.first_visit_utm_medium ELSE fact_orders.first_visit_utm_medium END,
+                    first_visit_utm_campaign = CASE WHEN EXCLUDED.attribution_ready IS TRUE OR fact_orders.attribution_ready IS NOT TRUE THEN EXCLUDED.first_visit_utm_campaign ELSE fact_orders.first_visit_utm_campaign END,
+                    first_visit_ad_click = CASE WHEN EXCLUDED.attribution_ready IS TRUE OR fact_orders.attribution_ready IS NOT TRUE THEN EXCLUDED.first_visit_ad_click ELSE fact_orders.first_visit_ad_click END,
+                    last_visit_source = CASE WHEN EXCLUDED.attribution_ready IS TRUE OR fact_orders.attribution_ready IS NOT TRUE THEN EXCLUDED.last_visit_source ELSE fact_orders.last_visit_source END,
+                    last_visit_utm_source = CASE WHEN EXCLUDED.attribution_ready IS TRUE OR fact_orders.attribution_ready IS NOT TRUE THEN EXCLUDED.last_visit_utm_source ELSE fact_orders.last_visit_utm_source END,
+                    last_visit_utm_medium = CASE WHEN EXCLUDED.attribution_ready IS TRUE OR fact_orders.attribution_ready IS NOT TRUE THEN EXCLUDED.last_visit_utm_medium ELSE fact_orders.last_visit_utm_medium END,
+                    last_visit_utm_campaign = CASE WHEN EXCLUDED.attribution_ready IS TRUE OR fact_orders.attribution_ready IS NOT TRUE THEN EXCLUDED.last_visit_utm_campaign ELSE fact_orders.last_visit_utm_campaign END,
+                    last_visit_ad_click = CASE WHEN EXCLUDED.attribution_ready IS TRUE OR fact_orders.attribution_ready IS NOT TRUE THEN EXCLUDED.last_visit_ad_click ELSE fact_orders.last_visit_ad_click END,
+                    attribution_ready = CASE WHEN EXCLUDED.attribution_ready IS TRUE OR fact_orders.attribution_ready IS NOT TRUE THEN EXCLUDED.attribution_ready ELSE fact_orders.attribution_ready END;
                 """
                 execute_values(cur, upsert_query, order_records)
 

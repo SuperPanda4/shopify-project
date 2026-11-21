@@ -43,8 +43,12 @@ import etl.extract_shopify as shopify
 # (must match the INSERT column order there):
 # (order_id, merchant_id, customer_id, order_timestamp, order_date,
 #  financial_status, gross_sales, discount_amount,
-#  tax_amount, shipping_collected, gateway_fee_est)
-ORDER_ROW_LEN = 11
+#  tax_amount, shipping_collected, gateway_fee_est,
+#  first_visit_source, first_visit_utm_source, first_visit_utm_medium,
+#  first_visit_utm_campaign, first_visit_ad_click,
+#  last_visit_source, ..._utm_source, ..._utm_medium, ..._utm_campaign,
+#  last_visit_ad_click, attribution_ready)
+ORDER_ROW_LEN = 22
 COL_ORDER_ID = 0
 COL_MERCHANT_ID = 1
 COL_CUSTOMER_ID = 2
@@ -55,6 +59,9 @@ COL_DISCOUNT = 7
 COL_TAX = 8
 COL_SHIPPING = 9
 COL_GATEWAY_FEE = 10
+COL_FIRST_VISIT = slice(11, 16)   # source, utm source/medium/campaign, ad click
+COL_LAST_VISIT = slice(16, 21)
+COL_ATTRIBUTION_READY = 21
 
 # fact_refunds record tuple: (refund_id, merchant_id, order_id,
 # refund_timestamp, refund_date, refund_amount, note)
@@ -112,6 +119,16 @@ def _order(order_id, **extra):
     }
     base.update(extra)
     return base
+
+
+def _visit(source, landing_page=None, utm=None):
+    """A GraphQL CustomerVisit with the fields the extractor reads."""
+    return {"source": source, "landingPage": landing_page, "utmParameters": utm}
+
+
+def _journey(first=None, last=None, ready=True):
+    """A GraphQL CustomerJourneySummary."""
+    return {"ready": ready, "firstVisit": first, "lastVisit": last}
 
 
 def _ok(body):
@@ -638,3 +655,86 @@ def test_success_commits_and_closes_without_rollback(capsys):
     conn.rollback.assert_not_called()
     conn.close.assert_called_once()
     assert "1 page(s), 2 orders" in capsys.readouterr().out
+
+
+# --- Where the buyer came from (customerJourneySummary) -----------------------
+
+@pytest.mark.parametrize("url, expected", [
+    ("https://shop.com/p/x?gclid=abc", "gclid"),
+    ("https://shop.com/p/x?utm_source=tiktok&ttclid=E.1", "ttclid"),
+    ("https://shop.com/?fbclid=IwAR0", "fbclid"),
+    ("https://shop.com/?wbraid=1", "wbraid"),
+    # gclid wins over fbclid (checked in AD_CLICK_PARAMS order).
+    ("https://shop.com/?fbclid=1&gclid=2", "gclid"),
+    # No click id, an empty one, or no URL at all.
+    ("https://shop.com/p/x?utm_source=google", None),
+    ("https://shop.com/?gclid=", None),
+    (None, None),
+])
+def test_ad_click_id_finds_the_parameter_name(url, expected):
+    assert shopify.ad_click_id(url) == expected
+
+
+def test_first_and_last_visit_land_in_their_columns():
+    """Raw visit values are stored; the channel is worked out in the view."""
+    journey = _journey(
+        first=_visit("Google", "https://shop.com/?gclid=abc",
+                     {"source": "google", "medium": "cpc", "campaign": "brand"}),
+        last=_visit("Facebook", "https://shop.com/p/x?fbclid=1",
+                    {"source": "facebook", "medium": "paid", "campaign": "bf-sale"}),
+    )
+    [row] = _run_sync([_order(70, customerJourneySummary=journey)])
+    assert row[COL_FIRST_VISIT] == ("Google", "google", "cpc", "brand", "gclid")
+    assert row[COL_LAST_VISIT] == ("Facebook", "facebook", "paid", "bf-sale", "fbclid")
+    assert row[COL_ATTRIBUTION_READY] is True
+
+
+def test_order_without_journey_has_no_visit_data():
+    """POS, draft and API orders have no online visit: all 11 columns NULL."""
+    [row] = _run_sync([_order(71, customerJourneySummary=None)])
+    assert row[11:] == (None,) * 11
+
+
+def test_journey_not_ready_yet_is_flagged():
+    """ready False: stored as False so the view can count it as Unknown;
+    a later sync (the order is still in the 7-day window) fills it in."""
+    [row] = _run_sync([_order(72, customerJourneySummary=_journey(ready=False))])
+    assert row[COL_FIRST_VISIT] == (None,) * 5
+    assert row[COL_ATTRIBUTION_READY] is False
+
+
+def test_visit_without_utm_tags_keeps_shopify_source():
+    """A direct visit has no UTM tags and no click id, only Shopify's label."""
+    [row] = _run_sync([_order(73, customerJourneySummary=_journey(last=_visit("direct")))])
+    assert row[COL_LAST_VISIT] == ("direct", None, None, None, None)
+
+
+def test_long_or_blank_utm_values_are_cut_or_dropped():
+    """UTM tags are free text: cut to 255 characters, blanks become NULL."""
+    journey = _journey(last=_visit("Google", None,
+                                   {"source": "  ", "medium": "cpc", "campaign": "x" * 300}))
+    [row] = _run_sync([_order(74, customerJourneySummary=journey)])
+    source, utm_source, medium, campaign, click = row[COL_LAST_VISIT]
+    assert utm_source is None
+    assert len(campaign) == shopify.VISIT_TEXT_MAX
+    assert click is None
+
+
+def test_visit_data_is_replaced_only_by_ready_data():
+    """A re-fetched order must not wipe visit data we have with a 'not ready'
+    or empty answer, and the 11 columns must come from ONE answer."""
+    queries = _run(_FakeShopify([[_order(75)]]))["_queries"]
+    order_query = next(q for q in queries if "INSERT INTO fact_orders" in q)
+    update_part = " ".join(order_query.split("DO UPDATE SET")[1].split())
+    take_new = ("CASE WHEN EXCLUDED.attribution_ready IS TRUE OR "
+                "fact_orders.attribution_ready IS NOT TRUE THEN EXCLUDED.{0} "
+                "ELSE fact_orders.{0} END")
+    for column in ("first_visit_source", "first_visit_ad_click", "last_visit_utm_source",
+                   "last_visit_utm_campaign", "attribution_ready"):
+        assert f"{column} = " + take_new.format(column) in update_part
+
+
+def test_orders_query_asks_for_the_journey():
+    assert "customerJourneySummary" in shopify.ORDERS_QUERY
+    for field in ("ready", "firstVisit", "lastVisit", "landingPage", "utmParameters"):
+        assert field in shopify.ORDERS_QUERY

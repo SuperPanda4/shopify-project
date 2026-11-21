@@ -17,7 +17,8 @@ that matter: net sales, ad spend, contribution margin, blended MER and blended C
 - **Multi-tenant by design**: every table carries `merchant_id` with a cascading FK to `dim_merchants`, and every view is scoped per merchant.
 - **Shopify orders**: Admin API sync into `fact_orders`, with an estimated payment-gateway fee.
 - **Unified ad spend**: Meta, Google Ads and TikTok are normalized into one table, `fact_ad_spend_daily`, told apart by `channel`.
-- **Profit metrics**: `view_daily_summary` gives net sales, ad spend, contribution margin, blended MER and blended CAC per merchant per day.
+- **Daily metrics**: `view_daily_summary` gives net sales, ad spend, blended MER and blended CAC per merchant per day (contribution margin stays blank until product and shipping costs are loaded).
+- **Ads by channel**: `view_channel_summary` puts each platform's own figures next to the orders Shopify credits to that channel (by each order's last visit before buying).
 - **Idempotent loads**: every write is an upsert (`ON CONFLICT ... DO UPDATE`), so re-running a sync never duplicates rows.
 - **Schema migrations**: `scripts/migrate.py` applies the tables and views in `sql/` and records what ran (see [docs/database-sop.md](docs/database-sop.md)).
 - **Test data**: a seed script applies the schema through the migration runner and fills the test DB with fake multi-tenant data, nightly via GitHub Actions.
@@ -125,6 +126,7 @@ python -m etl.extract_tiktok --days 30
 ├── sql/
 │   ├── tables.sql                # Schema: dims, facts, indexes
 │   └── repeatable/
+│       ├── R__view_channel_summary.sql   # View: ads and orders per channel per day
 │       ├── R__view_customer_metrics.sql  # View: lifetime figures per customer
 │       └── R__view_daily_summary.sql     # View: daily profit metrics per merchant
 ├── tests/
@@ -166,6 +168,7 @@ TikTok ──┘   (tagged merchant_id)  └────────────
 | `fact_ad_spend_daily` | merchant × channel × campaign × day | Holds every ad platform, told apart by `channel`. |
 | `view_daily_summary` | one row per merchant per day | Net sales (refunds counted on their own day), ad spend, contribution margin, MER, CAC. `new_customers` counts each known customer's earliest order and **excludes guest checkouts**, which are shown in `guest_orders`. Always filter by `merchant_id`. |
 | `view_customer_metrics` | one row per customer | First/last order date, order count, net spend, refunds. Always filter by `merchant_id`. |
+| `view_channel_summary` | one row per merchant, day and channel | Ad platform figures (spend, clicks, CTR, CPC, platform-claimed purchases) next to Shopify's: orders, net sales and new customers credited to Meta / Google / TikTok / Other / Unknown by each order's last visit (`fact_orders.last_visit_*`). Always filter by `merchant_id`. |
 
 > ⚠️ **Known gap: refunds on older orders are missing.** The Shopify sync only
 > fetches orders *created* in its window (30 days by default) and reads refunds

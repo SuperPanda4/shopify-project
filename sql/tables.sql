@@ -91,6 +91,33 @@ CREATE TABLE IF NOT EXISTS fact_orders (
     shipping_cost       NUMERIC(10, 2),
     cogs_total          NUMERIC(10, 2),         -- NULL if any line item's unit_cogs is unknown
     gateway_fee_est     NUMERIC(10, 2) DEFAULT 0.00,
+    -- Where the buyer came from (Shopify customerJourneySummary): the FIRST
+    -- visit (what found the buyer, within Shopify's 30-day window) and the
+    -- LAST visit before the order (what closed it). view_channel_summary
+    -- turns these into a channel (Meta / Google / TikTok / Other / Unknown).
+    -- Raw values are stored, not the channel, so a changed rule never needs
+    -- a reload. All NULL = no visit data (POS / draft / API orders, or not
+    -- loaded yet). No defaults: an unknown source must not look like one.
+    --   *_source      Shopify's own label, e.g. "Facebook", "Google", "direct"
+    --   *_utm_*       utm_source / utm_medium / utm_campaign from the link
+    --   *_ad_click    ad click id found in the landing page URL:
+    --                 'gclid' / 'gbraid' / 'wbraid' (Google), 'ttclid'
+    --                 (TikTok), 'fbclid' (Facebook/Instagram, ads AND unpaid
+    --                 posts). Only the parameter NAME is kept, never its value
+    --                 or the URL.
+    first_visit_source       VARCHAR(255),
+    first_visit_utm_source   VARCHAR(255),
+    first_visit_utm_medium   VARCHAR(255),
+    first_visit_utm_campaign VARCHAR(255),
+    first_visit_ad_click     VARCHAR(16),
+    last_visit_source        VARCHAR(255),
+    last_visit_utm_source    VARCHAR(255),
+    last_visit_utm_medium    VARCHAR(255),
+    last_visit_utm_campaign  VARCHAR(255),
+    last_visit_ad_click      VARCHAR(16),
+    -- customerJourneySummary.ready: TRUE = Shopify finished the visit data;
+    -- FALSE = not yet (filled in on a later sync); NULL = order has none.
+    attribution_ready        BOOLEAN,
     -- No is_first_order column: "is this the customer's first order?" is
     -- worked out from this table in view_daily_summary (earliest order per
     -- customer). A stored flag from Shopify's orders_count went wrong for

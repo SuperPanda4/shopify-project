@@ -412,12 +412,87 @@ decided yet. Discuss before starting the items below.
   CAC 50; a guest order counts in orders and guest_orders but not in
   new_customers; merchant B's rows never change merchant A's numbers. If the
   docs and the SQL ever disagree, this test fails.
+- [ ] **Compare our numbers with Shopify's own reports (dev store).** The
+  metric-math test proves the SQL follows OUR formulas; it cannot prove the
+  formulas match what the merchant sees in Shopify. On a dev store with real
+  test orders (including a refund in a later month, a discount and a guest
+  order), put our Net Sales and Orders per day and per month next to
+  Shopify Analytics for the same period (ShopifyQL `FROM sales`, needs
+  `read_reports`). Every difference is either a bug or a definition we must
+  explain on the merchant page (e.g. Shopify counts shipping or tax in a
+  total we leave out). Repeat after any change to a view's formula.
 - [ ] **Merchant page: how we calculate your numbers.** Once the web-app
   decision is made (see "Launch: app install"), show each number's meaning,
   formula, example and what is included, left out or estimated, as a page
   or an (i) tooltip next to the number. Draft: docs/metrics-for-merchants.md
   (update it in the same PR as any change to a view's formula).
-- [ ] **Product and shipping costs: plan (changes the dashboard's numbers).**
+- [ ] **Store visits for Conversion Rate.** Does not change any number shown
+  today; without it, Conversion Rate (orders / visits) simply cannot be
+  shown. Shopify gives daily sessions through ShopifyQL (`shopifyqlQuery`,
+  `FROM sessions`, needs the `read_reports` permission); GA4 is the
+  alternative. Add a daily table per merchant (e.g.
+  `fact_sessions_daily (merchant_id, session_date, sessions)`, FK to
+  `dim_merchants` ON DELETE CASCADE), load it with the order sync, and add
+  the rate to the view.
+- [ ] **Ad spend days: line up with the store's time zone.** Orders and
+  refunds are placed on the store's day (we read the store's time zone).
+  Ad spend is not: Meta (`date_start`), TikTok (`stat_time_day`) and Google
+  Ads (`segments.date`) send one total per day, cut at midnight in the
+  *ad account's* time zone. Converting to UTC can't fix this, because the
+  day is already summed. *Example:* store in Athens, Meta account in New
+  York (7 h behind): spend at 02:00 Athens on 11 March lands on Meta's
+  10 March, so the daily MER and CAC mix two different days. Steps:
+  1. **Detect.** Save each ad account's time zone when it is connected (new
+     column on the ad account / connection row). When it differs from the
+     store's, show a note on the dashboard ("Your Meta account uses New York
+     time, so daily ad figures are shifted by 7 hours"). Monthly totals are
+     barely affected; daily figures are.
+  2. **Fix (only if step 1 shows real merchants with a mismatch).** Ask each
+     platform for spend per hour instead of per day, and place each hour on
+     the store's day ourselves. Costs about 24x more rows and API calls, and
+     each extractor needs its own change.
+- [ ] **Customer profile merges (check on a dev store).** A merchant can
+  merge two customer profiles (admin "Merge customer", or the
+  `customerMerge` mutation). Shopify moves the orders to the surviving
+  profile and the other profile is gone; this cannot be undone. Our data
+  would keep the older orders under the vanished `customer_id`, so that
+  person still counts as two customers (two "new customers", split lifetime
+  spend) until those orders are loaded again. On a dev store: create two
+  profiles with orders, merge them, then check (a) whether those orders'
+  `updatedAt` changes, so our "orders changed since" sync reloads them
+  with the new `customer_id`; (b) whether a merge webhook exists that we
+  could subscribe to. Then decide: reload the merged customer's orders and
+  delete the vanished `dim_customers` row (test DB first; rules.md section
+  1). Not covered on purpose: one person using two different emails gets two
+  profiles in Shopify too, so nobody can tell; the merchant page says so.
+
+- [ ] **Channel attribution: follow-ups.** `fact_orders` now stores each
+  order's first and last visit (Shopify `customerJourneySummary`) and
+  `view_channel_summary` credits each order to Meta / Google / TikTok /
+  Other / Unknown by its LAST visit (rules in that view's header).
+  1. **Check on a dev store:** place orders through links with UTM tags and
+     with `gclid` / `fbclid` / `ttclid`, and confirm the stored values and
+     the channel. Also check how soon `ready` turns true (an order is
+     re-read on every sync while it was updated in the last 7 days, so a
+     journey that is not ready yet is filled in on a later run).
+  2. **Tell merchants to tag their ads.** Meta: add URL parameters
+     `utm_source=facebook&utm_medium=paid` (or `{{site_source_name}}`) to
+     every ad; Google: keep auto-tagging on; TikTok: keep `ttclid` / add
+     UTMs. Without tags a paid Meta click lands in "Other", never in Meta:
+     the numbers are undercounted, never over-claimed.
+  3. **Merchant page:** explain the channel rules and the "Unknown" share
+     (POS, draft orders, blocked tracking, other device).
+  4. **Later:** first-visit model ("which channel FOUND the customer") next
+     to last visit; the data is already stored.
+
+---
+
+## 🔭 Later: profit metrics (after the standard metrics are exact)
+
+- [ ] **Product and shipping costs: plan.** *Parked (decided 2026-11-21):
+  COGS and Contribution Margin are not shown to merchants until the
+  standard metrics are exact; the cost columns and their NULL handling stay
+  in the schema, ready for later.*
   Without them these metrics are wrong: Total COGS (shows 0), Gross Profit
   and Gross Margin % (too high / 100%), Shipping Margin (all shipping fees
   look like profit) and **Contribution Margin** (too high twice over; the
@@ -458,45 +533,6 @@ decided yet. Discuss before starting the items below.
      of orders. Add missing costs ->"), a label on each margin saying real
      or estimated, and update docs/metrics-for-merchants.md in the same PR
      as each step.
-- [ ] **Store visits for Conversion Rate.** Does not change any number shown
-  today; without it, Conversion Rate (orders / visits) simply cannot be
-  shown. Shopify gives daily sessions through ShopifyQL (`shopifyqlQuery`,
-  `FROM sessions`, needs the `read_reports` permission); GA4 is the
-  alternative. Add a daily table per merchant (e.g.
-  `fact_sessions_daily (merchant_id, session_date, sessions)`, FK to
-  `dim_merchants` ON DELETE CASCADE), load it with the order sync, and add
-  the rate to the view.
-- [ ] **Ad spend days: line up with the store's time zone.** Orders and
-  refunds are placed on the store's day (we read the store's time zone).
-  Ad spend is not: Meta (`date_start`), TikTok (`stat_time_day`) and Google
-  Ads (`segments.date`) send one total per day, cut at midnight in the
-  *ad account's* time zone. Converting to UTC can't fix this, because the
-  day is already summed. *Example:* store in Athens, Meta account in New
-  York (7 h behind): spend at 02:00 Athens on 11 March lands on Meta's
-  10 March, so the daily MER and CAC mix two different days. Steps:
-  1. **Detect.** Save each ad account's time zone when it is connected (new
-     column on the ad account / connection row). When it differs from the
-     store's, show a note on the dashboard ("Your Meta account uses New York
-     time, so daily ad figures are shifted by 7 hours"). Monthly totals are
-     barely affected; daily figures are.
-  2. **Fix (only if step 1 shows real merchants with a mismatch).** Ask each
-     platform for spend per hour instead of per day, and place each hour on
-     the store's day ourselves. Costs about 24x more rows and API calls, and
-     each extractor needs its own change.
-- [ ] **Customer profile merges (check on a dev store).** A merchant can
-  merge two customer profiles (admin "Merge customer", or the
-  `customerMerge` mutation). Shopify moves the orders to the surviving
-  profile and the other profile is gone; this cannot be undone. Our data
-  would keep the older orders under the vanished `customer_id`, so that
-  person still counts as two customers (two "new customers", split lifetime
-  spend) until those orders are loaded again. On a dev store: create two
-  profiles with orders, merge them, then check (a) whether those orders'
-  `updatedAt` changes, so our "orders changed since" sync reloads them
-  with the new `customer_id`; (b) whether a merge webhook exists that we
-  could subscribe to. Then decide: reload the merged customer's orders and
-  delete the vanished `dim_customers` row (test DB first; rules.md section
-  1). Not covered on purpose: one person using two different emails gets two
-  profiles in Shopify too, so nobody can tell; the merchant page says so.
 
 ---
 
