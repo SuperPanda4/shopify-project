@@ -56,6 +56,19 @@
 --   {"EUR": 120.50}. A non-NULL foreign_ad_spend means that day's ad_spend,
 --   MER and CAC leave out that spend.
 --
+-- How unknown costs are handled (cogs_total, shipping_cost):
+--   NULL in fact_orders means "cost not known yet", never "free". Postgres
+--   sum() silently SKIPS NULLs, so a plain sum over a day with 10 orders of
+--   which 2 have a cost would return only those 2 costs, and the margin would
+--   look far better than reality. Instead:
+--     - orders_with_product_cost / orders_with_shipping_cost count how many
+--       counted orders that day have the cost (coverage);
+--     - total_cogs, shipping_margin and contribution_margin are NULL (blank)
+--       unless EVERY counted order that day has the cost they need.
+--   A day with no orders (only refunds or ad spend) has nothing unknown, so
+--   its margin is shown. Showing a partial margin ("based on 82% of orders")
+--   is an open decision, see docs/todo.md "Product and shipping costs: plan".
+--
 -- Tenant safety: every CTE groups by merchant_id and every join matches on
 --   merchant_id + date (or merchant_id + order_id), so one merchant's sales,
 --   refunds or spend never mix with another's.
@@ -105,8 +118,15 @@ CREATE VIEW view_daily_summary AS
             count(f.order_id)                                   AS new_customer_orders,
             count(*) FILTER (WHERE o.customer_id IS NULL)       AS guest_orders,
             sum(o.gross_sales - o.discount_amount)              AS order_sales,
-            sum(o.cogs_total)                                   AS total_cogs,
-            sum(o.shipping_collected - o.shipping_cost)         AS shipping_margin,
+            -- Coverage: count() of a column counts only non-NULL values.
+            count(o.cogs_total)                                 AS orders_with_product_cost,
+            count(o.shipping_cost)                              AS orders_with_shipping_cost,
+            -- Cost sums: NULL unless every order of the day has the cost
+            -- (sum() alone would skip the unknown ones, see header).
+            CASE WHEN count(o.cogs_total) = count(*)
+                 THEN sum(o.cogs_total) END                     AS total_cogs,
+            CASE WHEN count(o.shipping_cost) = count(*)
+                 THEN sum(o.shipping_collected - o.shipping_cost) END AS shipping_margin,
             sum(o.gateway_fee_est)                              AS total_gateway_fees
         FROM fact_orders o
         -- Tenant AND order id: a first order of merchant A never matches B.
@@ -173,16 +193,27 @@ CREATE VIEW view_daily_summary AS
     -- Net sales = that day's (gross - discounts) minus that day's refunds.
     COALESCE(o.order_sales, 0.00) - COALESCE(r.total_refunds, 0.00) AS net_sales,
     COALESCE(a.total_ad_spend, 0.00)                            AS ad_spend,
-    COALESCE(o.total_cogs, 0.00)                                AS total_cogs,
+    -- NULL = at least one counted order that day has no product cost yet.
+    -- 0.00 on a day without orders (nothing to cost).
+    CASE WHEN o.merchant_id IS NULL THEN 0.00 ELSE o.total_cogs END AS total_cogs,
     -- Contribution margin = net sales - COGS - ad spend + shipping margin - fees.
-    round(
-        COALESCE(o.order_sales, 0.00) - COALESCE(r.total_refunds, 0.00)
-        - COALESCE(o.total_cogs, 0.00)
-        - COALESCE(a.total_ad_spend, 0.00)
-        + COALESCE(o.shipping_margin, 0.00)
-        - COALESCE(o.total_gateway_fees, 0.00),
-        2
-    )                                                           AS contribution_margin,
+    -- NULL (blank) when the day has orders and any of them lacks its product
+    -- or shipping cost: o.total_cogs / o.shipping_margin are then NULL, and
+    -- NULL in the sum makes the whole result NULL. Not COALESCEd to 0 on
+    -- purpose: an unknown cost must not count as free. A day without orders
+    -- (o.merchant_id IS NULL: only refunds or ad spend) has no costs to know.
+    CASE
+        WHEN o.merchant_id IS NULL
+          OR (o.total_cogs IS NOT NULL AND o.shipping_margin IS NOT NULL)
+        THEN round(
+            COALESCE(o.order_sales, 0.00) - COALESCE(r.total_refunds, 0.00)
+            - COALESCE(o.total_cogs, 0.00)
+            - COALESCE(a.total_ad_spend, 0.00)
+            + COALESCE(o.shipping_margin, 0.00)
+            - COALESCE(o.total_gateway_fees, 0.00),
+            2
+        )
+    END                                                         AS contribution_margin,
     -- Blended MER = net sales / ad spend (NULL when there was no shop-currency spend).
     CASE
         WHEN COALESCE(a.total_ad_spend, 0) > 0 THEN round(
@@ -209,7 +240,12 @@ CREATE VIEW view_daily_summary AS
     -- Orders without a customer id (guest checkout, or customer deleted).
     -- Included in total_orders and sales, NOT in new_customers / CAC.
     -- Show it next to new_customers so the exclusion is visible in reports.
-    COALESCE(o.guest_orders, 0)                                 AS guest_orders
+    COALESCE(o.guest_orders, 0)                                 AS guest_orders,
+    -- Cost coverage: how many of total_orders have a known product cost /
+    -- shipping cost. Equal to total_orders = the margin above is complete.
+    -- Show them next to the margin ("Product costs known for 8 of 10 orders").
+    COALESCE(o.orders_with_product_cost, 0)                     AS orders_with_product_cost,
+    COALESCE(o.orders_with_shipping_cost, 0)                    AS orders_with_shipping_cost
     FROM report_days d
     -- Every join matches on tenant AND date: a date-only join would pair
     -- merchant A's sales with merchant B's refunds or ad spend.
