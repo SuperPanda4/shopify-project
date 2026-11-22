@@ -94,25 +94,6 @@ Blank on days with no new customers. Because guest checkouts aren't counted
 as new customers, CAC can look a little higher than reality on stores with
 many guest orders.
 
-### Contribution Margin
-
-What's left from sales after every cost that grows with each order.
-
-**= Net Sales − product costs − Ad Spend + (shipping charged − shipping cost) − payment fees**
-
-*Example: 850 − 300 − 200 + 10 − 25 → 335.*
-
-**Payment fees are estimated** at 2.9% + 0.30 per order.
-
-*Not available yet:* we show this once your product costs and shipping costs
-are loaded. Without them, the number would look better than reality.
-
-> Internal: `cogs_total` and `shipping_cost` are not loaded yet, so they are
-> NULL (unknown) and `view_daily_summary` returns `contribution_margin` and
-> `total_cogs` as NULL for any day where a counted order lacks a cost.
-> `orders_with_product_cost` / `orders_with_shipping_cost` give the coverage
-> to show next to it. See docs/todo.md "Product and shipping costs: plan".
-
 ### Customer Spend (lifetime)
 
 How much one customer has spent with you in total.
@@ -125,14 +106,71 @@ Guest orders don't belong to any customer.
 
 ---
 
+## Ads by channel: where your buyers came from
+
+For each ad channel (Meta, Google, TikTok) we show two sets of numbers side
+by side.
+
+**What the ad platform reports about itself:** spend, impressions (how often
+your ad was shown), clicks, and the purchases and revenue the platform says it
+brought.
+
+- **CTR = Clicks ÷ Impressions.** *Example: 50 clicks from 2,000 views → 2.5%.*
+- **CPC = Ad Spend ÷ Clicks.** *Example: 100 spent, 50 clicks → 2.00 per click.*
+- **Platform ROAS = Revenue the platform claims ÷ Ad Spend.** Each platform
+  gives itself full credit, so one sale can be claimed by Meta *and* Google.
+  Added together, these can be more than your real sales.
+
+**When an ad account uses another currency.** If your store sells in EUR
+but, say, your TikTok account is billed in USD, we can't add or compare those
+amounts yet, because we don't convert currencies. So for that channel:
+
+- the spend and the revenue TikTok claims are shown **separately, in USD**
+  (*for example: spend 10 USD, claimed revenue 40 USD*);
+- they're **not** included in your EUR totals, and CPC, ROAS, cost per order
+  and CAC for that channel stay **empty** instead of showing a misleading 0;
+- views, clicks and the number of sales TikTok claims are shown as usual,
+  because they don't depend on currency.
+
+Tip: set your ad accounts to your store's currency where the platform allows
+it, and every number is filled in.
+
+**What your Shopify orders say:** we look at each order's **last visit
+before the purchase** and give the whole order to exactly one channel, so
+these add up to your real totals.
+
+- **Orders, Net Sales, New Customers** per channel.
+- **Cost per Order = Ad Spend ÷ Orders** from that channel.
+- **CAC = Ad Spend ÷ New Customers** from that channel.
+- **ROAS = Net Sales ÷ Ad Spend** of that channel.
+
+*Example: Meta spent 300 and brought 10 orders worth 900 → cost per order 30,
+ROAS 3.0.*
+
+How we decide the channel: a link from an ad carries a marker. Google and
+TikTok add one to every ad click automatically. For Meta, add URL parameters
+to your ads (for example `utm_source=facebook&utm_medium=paid`). Without
+them, we can't tell a Meta ad from an unpaid Facebook post, so those orders
+show under **Other**. We'd rather show too few orders for an ad channel than
+claim orders it didn't bring.
+
+**Other** = visits from anywhere else (search results, email, typing your
+address). **Unknown** = orders without visit data: orders made in person or
+by your team, visits we couldn't track (for example a blocked tracker or
+another device), or orders whose data Shopify is still preparing.
+
+> Internal: rules in sql/repeatable/R__view_channel_summary.sql; follow-ups
+> in docs/todo.md "Channel attribution: follow-ups".
+
+---
+
 ## What we don't show yet, and why
 
-- **Product costs and gross margin:** these need the cost per item, entered
-  in Shopify. Shopify only keeps the current cost, so we have to save it as
-  orders come in.
-- **Real shipping costs:** they come from your carrier or fulfilment company,
-  not from Shopify.
+- **Profit (product costs, shipping costs, margins):** coming later. We first
+  make sure every number above is exact; profit needs your product and
+  shipping costs, which most stores haven't entered.
 - **Conversion rate:** it needs store visits, which we don't load yet.
 
 > Internal: AOV, Refund Rate and Discount Rate can be added from the same
 > data once the app shows them (definitions in docs/e-commerce-metrics.md).
+> Profit plan parked in docs/todo.md "Product and shipping costs: plan".

@@ -23,6 +23,7 @@ describes how this changes after launch.
 | `sql/tables.sql` | Tables (`dim_*`, `fact_*`) and indexes | First | **Yes**. Tables hold data. |
 | `sql/repeatable/R__view_daily_summary.sql` | `view_daily_summary` | After `tables.sql` | **No**. A view is only a saved query. |
 | `sql/repeatable/R__view_customer_metrics.sql` | `view_customer_metrics` (lifetime customer figures) | After `tables.sql` | **No**. A view is only a saved query. |
+| `sql/repeatable/R__view_channel_summary.sql` | `view_channel_summary` (ads and orders per channel) | After `tables.sql` | **No**. A view is only a saved query. |
 | `scripts/migrate.py` | The migration runner, which applies all of the above | Locally and from CI/CD | Writes only `schema_migrations` |
 | `scripts/seed_mock_data.py` | Fake data. It calls the runner first for the schema. | Nightly on the **test DB** (`daily_seed.yml`) | Mock only |
 
@@ -206,7 +207,7 @@ column in `tables.sql` does nothing on its own. The table must be recreated.
 
    ```sql
    -- Views first: they depend on the tables.
-   DROP VIEW IF EXISTS view_daily_summary, view_customer_metrics;
+   DROP VIEW IF EXISTS view_daily_summary, view_customer_metrics, view_channel_summary;
    -- All seven tables in ONE statement: Postgres works out the order itself
    -- (children before parents). No CASCADE, so nothing outside this list
    -- can be dropped by accident.
