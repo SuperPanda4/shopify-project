@@ -489,7 +489,12 @@ def ad_click_id(landing_page):
     Example: "https://shop.com/p/x?gclid=abc&utm_source=google" -> "gclid"."""
     if not landing_page:
         return None
-    params = parse_qs(urlsplit(landing_page).query)
+    try:
+        params = parse_qs(urlsplit(landing_page).query)
+    except ValueError:
+        # A malformed URL (e.g. "https://[shop.com/?gclid=1": "Invalid IPv6
+        # URL") must not stop the merchant's whole sync: no click id known.
+        return None
     for name in AD_CLICK_PARAMS:
         if params.get(name):
             return name

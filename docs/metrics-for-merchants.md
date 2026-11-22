@@ -121,6 +121,20 @@ brought.
   gives itself full credit, so one sale can be claimed by Meta *and* Google.
   Added together, these can be more than your real sales.
 
+**When an ad account uses another currency.** If your store sells in EUR
+but, say, your TikTok account is billed in USD, we can't add or compare those
+amounts yet, because we don't convert currencies. So for that channel:
+
+- the spend and the revenue TikTok claims are shown **separately, in USD**
+  (*for example: spend 10 USD, claimed revenue 40 USD*);
+- they're **not** included in your EUR totals, and CPC, ROAS, cost per order
+  and CAC for that channel stay **empty** instead of showing a misleading 0;
+- views, clicks and the number of sales TikTok claims are shown as usual,
+  because they don't depend on currency.
+
+Tip: set your ad accounts to your store's currency where the platform allows
+it, and every number is filled in.
+
 **What your Shopify orders say:** we look at each order's **last visit
 before the purchase** and give the whole order to exactly one channel, so
 these add up to your real totals.

@@ -36,7 +36,8 @@
 --
 -- Channel rules (an order's LAST visit; first match wins). "Paid medium" =
 -- utm_medium is cpc, ppc, cpm, ad, ads, or starts or ends with "paid"
--- (paid, paid_social, paidsearch, social_paid, ...), any letter case.
+-- (paid, paid_social, paidsearch, social_paid, ...), any letter case, but
+-- NOT a negation (unpaid, nonpaid, non_paid, non-paid, not_paid, ...).
 --   Google   ad click id gclid / gbraid / wbraid (Google adds these only to
 --            AD clicks), or utm_source google / youtube with a paid medium.
 --   TikTok   ad click id ttclid (TikTok ads only), or utm_source tiktok with
@@ -59,7 +60,9 @@
 -- refund_date, in the channel of the refunded order; new customer = the
 -- customer's earliest counted order (guests excluded); only spend in the
 -- shop's currency goes into ad_spend and the ratios, other currencies are
--- listed in foreign_ad_spend.
+-- listed in foreign_ad_spend. The same for the revenue a platform claims:
+-- claimed in another currency -> foreign_platform_revenue (e.g.
+-- {"USD": 40.00}), and platform_revenue stays NULL rather than a fake 0.00.
 --
 -- Daily ratios are noisy (an ad clicked on Monday can sell on Tuesday):
 -- for months, sum the parts and divide again, never average daily ratios
@@ -104,12 +107,15 @@ CREATE VIEW view_channel_summary AS
             END                                                 AS channel
         FROM fact_orders o
         -- "Paid medium" worked out once per order (rules in the header).
+        -- m = the medium in lower case (NULL when the link had none).
         CROSS JOIN LATERAL (
             SELECT COALESCE(
-                lower(o.last_visit_utm_medium) IN ('cpc', 'ppc', 'cpm', 'ad', 'ads')
-                OR lower(o.last_visit_utm_medium) LIKE 'paid%'
-                OR lower(o.last_visit_utm_medium) LIKE '%paid',
+                m IN ('cpc', 'ppc', 'cpm', 'ad', 'ads')
+                OR ((m LIKE 'paid%' OR m LIKE '%paid')
+                    -- "unpaid", "non_paid", "not-paid" end with "paid" too.
+                    AND m !~ '(un|non|not)[ _-]?paid'),
                 FALSE)                                          AS is_paid
+            FROM (SELECT lower(o.last_visit_utm_medium) AS m) medium
         ) p
         WHERE o.financial_status IN ('paid', 'partially_refunded', 'refunded')
     ),
@@ -180,6 +186,9 @@ CREATE VIEW view_channel_summary AS
             sum(platform_revenue) FILTER (WHERE is_shop_currency) AS platform_revenue,
             jsonb_object_agg(currency, spend) FILTER (WHERE NOT is_shop_currency)
                                                                 AS foreign_ad_spend,
+            -- Revenue the platform claims in another currency, per currency.
+            jsonb_object_agg(currency, platform_revenue) FILTER (WHERE NOT is_shop_currency)
+                                                                AS foreign_platform_revenue,
             -- Counts have no currency: every row counts.
             sum(impressions)                                    AS impressions,
             sum(clicks)                                         AS clicks,
@@ -213,7 +222,10 @@ CREATE VIEW view_channel_summary AS
     CASE WHEN COALESCE(a.clicks, 0) > 0 AND a.ad_spend IS NOT NULL
          THEN round(a.ad_spend / a.clicks, 2) END               AS cpc,
     COALESCE(a.platform_conversions, 0)                         AS platform_conversions,
-    COALESCE(a.platform_revenue, 0.00)                          AS platform_revenue,
+    -- NULL = nothing claimed in the shop's currency (no ad rows, or only
+    -- foreign ones: see foreign_platform_revenue). Never a fake 0.00.
+    a.platform_revenue,
+    a.foreign_platform_revenue,
     -- Platform ROAS = the revenue the platform CLAIMS / spend.
     CASE WHEN COALESCE(a.ad_spend, 0) > 0
          THEN round(COALESCE(a.platform_revenue, 0.00) / a.ad_spend, 2) END AS platform_roas,

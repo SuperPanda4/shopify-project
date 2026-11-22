@@ -57,9 +57,11 @@ The made-up store (merchant A = 990001, shop currency EUR):
     O8  guest  paid  gross 30   only fbclid (could be an unpaid post) -> Other
     O9  guest  paid  gross 20   direct visit                          -> Other
     O10 guest  paid  gross 10   gclid, but visit data not ready yet   -> Unknown
+    O11 guest  paid  gross 15   utm facebook / "unpaid" (organic post) -> Other
     ads Google 40 EUR (1,000 views, 20 clicks, claims 3 sales worth 150)
         Meta   25 EUR (2,000 views, 50 clicks, claims 2 sales worth 120)
-        TikTok 10 USD (500 views, 5 clicks, claims 1 sale): not shop currency
+        TikTok 10 USD (500 views, 5 clicks, claims 1 sale worth 40 USD):
+               not the shop's currency, so listed apart
   O1-O5 have no visit data, so they count as Unknown.
 
   Merchant B (990002, USD) reuses the SAME order id 1 and customer id 1 on
@@ -148,6 +150,7 @@ def _insert_store(cur) -> None:
         (A, 8, None, D_MAR07, "paid",               "30",  "0",  "0", "0", "5",  "0"),
         (A, 9, None, D_MAR07, "paid",               "20",  "0",  "0", "0", "5",  "0"),
         (A, 10, None, D_MAR07, "paid",              "10",  "0",  "0", "0", "2",  "0"),
+        (A, 11, None, D_MAR07, "paid",              "15",  "0",  "0", "0", "3",  "0"),
         # Merchant B: same ids, different tenant, big numbers.
         (B, 1, 1,    D_JAN10, "partially_refunded", "1000", "0", "0", "0", "100", "0"),
     ]
@@ -175,6 +178,8 @@ def _insert_store(cur) -> None:
         # Not ready yet, but already carrying a Google click: must stay
         # Unknown, because Shopify hasn't finished this order's visit data.
         (10, "Google",   None,       None,          "gclid",  False),
+        # "unpaid" ends with "paid" but is NOT a paid medium.
+        (11, "Facebook", "facebook", "unpaid",      None,     True),
     ]
     cur.executemany(
         "UPDATE fact_orders SET last_visit_source = %s, last_visit_utm_source = %s,"
@@ -371,13 +376,13 @@ def _channels(cur, merchant_id: int, d: date) -> dict:
 
 
 def test_each_order_lands_in_its_channel(cur):
-    """7 Mar: gclid -> Google; tagged paid Facebook -> Meta; fbclid alone and
-    direct -> Other (not proof of an ad); not ready -> Unknown."""
+    """7 Mar: gclid -> Google; tagged paid Facebook -> Meta; fbclid alone,
+    "unpaid" and direct -> Other (not proof of an ad); not ready -> Unknown."""
     ch = _channels(cur, A, D_MAR07)
     assert set(ch) == {"Google", "Meta", "TikTok", "Other", "Unknown"}
     assert ch["Google"]["orders"] == 1
     assert ch["Meta"]["orders"] == 1
-    assert ch["Other"]["orders"] == 2
+    assert ch["Other"]["orders"] == 3
     assert ch["Unknown"]["orders"] == 1
     assert ch["TikTok"]["orders"] == 0          # spend but no order proven
 
@@ -419,8 +424,9 @@ def test_meta_refund_and_guest(cur):
 
 def test_foreign_currency_spend_gives_no_money_ratios(cur):
     """TikTok's 10 USD can't be compared with EUR sales: it is listed apart,
-    and CPC / ROAS are blank rather than a fake 0.00. Clicks, views and the
-    claimed sale count have no currency, so they are shown."""
+    and CPC / ROAS are blank rather than a fake 0.00. The 40 USD revenue
+    TikTok claims is listed apart too, and platform_revenue is blank (not 0).
+    Clicks, views and the claimed sale count have no currency, so they show."""
     t = _channels(cur, A, D_MAR07)["TikTok"]
     assert t["ad_spend"] == Decimal("0.00")
     assert t["foreign_ad_spend"] == {"USD": 10}
@@ -428,7 +434,8 @@ def test_foreign_currency_spend_gives_no_money_ratios(cur):
     assert t["ctr"] == Decimal("0.0100")
     assert t["cpc"] is None
     assert t["platform_roas"] is None
-    assert t["platform_revenue"] == Decimal("0.00")   # claimed in USD: not added
+    assert t["platform_revenue"] is None              # nothing claimed in EUR
+    assert t["foreign_platform_revenue"] == {"USD": 40}
 
 
 def test_channels_without_ads_have_no_cost_ratios(cur):
@@ -439,7 +446,8 @@ def test_channels_without_ads_have_no_cost_ratios(cur):
         assert ch[name]["ad_spend"] == Decimal("0.00")
         assert ch[name]["cost_per_order"] is None
         assert ch[name]["roas"] is None
-    assert ch["Other"]["net_sales"] == Decimal("50.00")     # 30 + 20
+        assert ch[name]["platform_revenue"] is None     # no platform row at all
+    assert ch["Other"]["net_sales"] == Decimal("65.00")     # 30 + 20 + 15
     assert ch["Unknown"]["net_sales"] == Decimal("10.00")
 
 

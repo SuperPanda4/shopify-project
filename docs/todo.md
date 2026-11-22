@@ -482,8 +482,17 @@ decided yet. Discuss before starting the items below.
      the numbers are undercounted, never over-claimed.
   3. **Merchant page:** explain the channel rules and the "Unknown" share
      (POS, draft orders, blocked tracking, other device).
-  4. **Later:** first-visit model ("which channel FOUND the customer") next
-     to last visit; the data is already stored.
+  4. **Check real UTM spellings with the first real store.** UTM tags are
+     free text typed by merchants and their tools, so a dev store can't show
+     what real stores use. Read-only, per merchant: `SELECT
+     lower(last_visit_utm_source), lower(last_visit_utm_medium), count(*)
+     FROM fact_orders WHERE merchant_id = %s GROUP BY 1, 2 ORDER BY 3 DESC`.
+     Check every common pair lands in the right channel (e.g. is "social"
+     paid or not?) and adjust the rules in `view_channel_summary`.
+  5. **Later:** first-visit model ("which channel FOUND the customer") next
+     to last visit; the data is already stored. And a currency table, so
+     foreign-currency spend and claimed revenue can be converted instead of
+     listed apart.
 
 ---
 

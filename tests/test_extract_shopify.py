@@ -670,6 +670,8 @@ def test_success_commits_and_closes_without_rollback(capsys):
     ("https://shop.com/p/x?utm_source=google", None),
     ("https://shop.com/?gclid=", None),
     (None, None),
+    # Malformed URL: no click id, and above all no crash of the whole sync.
+    ("https://[shop.com/?gclid=1", None),
 ])
 def test_ad_click_id_finds_the_parameter_name(url, expected):
     assert shopify.ad_click_id(url) == expected
