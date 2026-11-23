@@ -878,6 +878,41 @@ def test_failed_token_request_names_the_cause_not_the_secret(client_credentials)
     assert "secret-xyz" not in str(err.value) and "id-123" not in str(err.value)
 
 
+def test_token_request_retries_a_temporary_error(client_credentials):
+    """One 503 from Shopify, then the token: the sync goes on after a short wait."""
+    answers = [_token_answer(status=503), _token_answer("tok-ok")]
+    with mock.patch.object(shopify.requests, "post", side_effect=answers) as post,          mock.patch.object(shopify.time, "sleep") as sleep:
+        assert shopify.access_token() == "tok-ok"
+    assert post.call_count == 2
+    sleep.assert_called_once()
+
+
+def test_token_request_does_not_retry_wrong_credentials(client_credentials):
+    """401 = wrong id/secret: trying again cannot help, so stop at once."""
+    with mock.patch.object(shopify.requests, "post",
+                           return_value=_token_answer(status=401)) as post,          mock.patch.object(shopify.time, "sleep") as sleep:
+        with pytest.raises(RuntimeError, match="HTTP 401"):
+            shopify.access_token()
+    assert post.call_count == 1
+    sleep.assert_not_called()
+
+
+def test_token_request_gives_up_after_max_attempts(client_credentials):
+    """Shopify answers 503 every time: stop after MAX_ATTEMPTS with the status."""
+    with mock.patch.object(shopify.requests, "post",
+                           return_value=_token_answer(status=503)) as post,          mock.patch.object(shopify.time, "sleep"):
+        with pytest.raises(RuntimeError, match="HTTP 503") as err:
+            shopify.access_token()
+    assert post.call_count == shopify.MAX_ATTEMPTS
+    assert "dev.myshopify.com" in str(err.value)          # names the store
+
+
+def test_token_request_retries_a_network_error(client_credentials):
+    answers = [shopify.requests.ConnectionError("down"), _token_answer("tok-ok")]
+    with mock.patch.object(shopify.requests, "post", side_effect=answers),          mock.patch.object(shopify.time, "sleep"):
+        assert shopify.access_token() == "tok-ok"
+
+
 def test_missing_credentials_fail_with_a_clear_message(client_credentials):
     with mock.patch.object(shopify, "CLIENT_SECRET", None),          mock.patch.object(shopify.requests, "post") as post:
         with pytest.raises(ValueError, match="SHOPIFY_CLIENT_SECRET"):

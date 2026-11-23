@@ -77,11 +77,33 @@ def access_token() -> str:
             "(or SHOPIFY_ADMIN_ACCESS_TOKEN) in .env; see README 'Environment Variables'."
         )
     # Form-encoded, as Shopify's docs show. No "scope" field on purpose.
-    response = requests.post(TOKEN_URL, data={
+    form = {
         "grant_type": "client_credentials",
         "client_id": CLIENT_ID,
         "client_secret": CLIENT_SECRET,
-    }, timeout=60)
+    }
+    # Same retry rule as graphql_request: a temporary problem (429 / 5xx /
+    # network error / timeout) is retried with the same waits, up to
+    # MAX_ATTEMPTS tries. Without this, one 503 at the start of a run or at
+    # the daily renewal would stop the whole sync. Other answers (400/401
+    # wrong id/secret, 404 wrong domain) are not retried: trying again
+    # cannot fix them.
+    for attempt in range(MAX_ATTEMPTS):
+        last_attempt = attempt == MAX_ATTEMPTS - 1
+        try:
+            response = requests.post(TOKEN_URL, data=form, timeout=60)
+        except (requests.ConnectionError, requests.Timeout) as exc:
+            if last_attempt:
+                raise
+            problem, wait = type(exc).__name__, _retry_wait(attempt)
+        else:
+            if response.status_code in RETRY_HTTP_STATUSES and not last_attempt:
+                problem, wait = f"HTTP {response.status_code}", _retry_wait(attempt, response)
+            else:
+                break
+        print(f"[shopify] token request to {SHOPIFY_DOMAIN}: {problem}, retrying in "
+              f"{wait:.1f}s (attempt {attempt + 2}/{MAX_ATTEMPTS})")
+        time.sleep(wait)
     if response.status_code != 200:
         # Status only: the body is not needed to act, and nothing secret is
         # echoed. 400/401 usually = wrong id/secret, or the app is not
