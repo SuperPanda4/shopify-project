@@ -165,7 +165,10 @@ CREATE TABLE IF NOT EXISTS fact_ad_spend_daily (
     spend_id            VARCHAR(64) PRIMARY KEY,
     merchant_id         BIGINT NOT NULL REFERENCES dim_merchants(merchant_id) ON DELETE CASCADE,
     spend_date          DATE NOT NULL,
-    channel             VARCHAR(32) DEFAULT 'Meta',
+    -- 'Meta' / 'Google' / 'TikTok' (etl/ad_spend.py). Required, no default:
+    -- a loader that forgets it fails instead of mislabelling its rows
+    -- (rules.md No Silent Defaults).
+    channel             VARCHAR(32) NOT NULL,
     campaign_id         VARCHAR(64) NOT NULL,
     campaign_name       VARCHAR(255) NOT NULL,
     ad_spend            NUMERIC(10, 2) NOT NULL,

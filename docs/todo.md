@@ -120,35 +120,72 @@ After launch, each becomes its own `V` file.
   `view_customer_metrics.total_spend` stay overstated. Check which scopes the
   app has. Fix: request `read_all_orders`, or receive refunds through the
   `refunds/create` webhook (see "Raw events and webhooks").
-- [ ] **Test the Shopify ETL against a real store (development store).**
-  Today `extract_shopify.py` has only been tested with mocks (fake Shopify
-  response, fake database) and the nightly seed writes fake rows straight into
-  the tables, so the real Shopify call and the real upsert SQL have never run
-  together. Create a free **development store** in a Shopify Partner account
-  and check, end to end against `TEST_DATABASE_URL`:
-  - Create a few test orders by hand (one with a customer, one guest checkout,
-    one in a non-USD currency if possible), then run
-    `python -m etl.extract_shopify`: do the rows land in `dim_customers`,
-    `fact_orders` and `fact_refunds` with the right dates and amounts?
-  - Issue a partial refund in the store admin, run the sync again: does the
-    order come back (does its `updated_at` really change on a refund?), is the
-    refund added to `fact_refunds`, and is the order's `financial_status`
-    updated instead of duplicated?
-  - Edit an order's shipping or customer, run again: are the columns in the
-    `ON CONFLICT ... DO UPDATE` list refreshed?
-  - **Confirm what Shopify sends for a redacted customer.** Create a customer
-    with an order, then redact them (or delete the customer and submit a
-    data-erasure request in the store admin), change the order (add a tag),
-    and run the sync. Does the order still embed the `customer` object (id,
-    `created_at`, address)? Or is `customer` null? The answer decides whether
-    the do-not-restore list (see "Redact requests") is enough on its own. The
-    comment in `extract_shopify.py` that says the customer is NULL after a
-    redaction is an unverified assumption until this is checked.
-  - Note what Shopify really returns (field names, `orders_count`, missing
-    `customer` on guests) and fix the extractor or the mocks where they differ.
-  - Optional first step, no store needed: run the real ETL against the test
-    DB with only the web call mocked, twice with changed data, to catch SQL
-    mistakes.
+- [ ] **Dev store test: runbook (do the steps in order).** Until now the
+  sync has run only against fake Shopify answers. Since 2026-11-22
+  `tests/test_extract_shopify_db.py` runs its real SQL on the test DB (two
+  syncs, changed data, rolled back), so a failure below is about what
+  Shopify really sends, not our SQL. Write every finding into the todo item
+  it belongs to and fix the extractor, the mocks or a view where they
+  differ.
+
+  **A. Set up (once)**
+  1. Create a free development store from a Shopify Partner / Dev Dashboard
+     account (test orders there cost nothing).
+  2. Create the app for that one store **in the Dev Dashboard** (Shopify's
+     docs: "If you're building a solution for a single store, then create
+     your custom app in the Dev Dashboard"). Scopes: `read_orders`,
+     `read_customers` (and `read_reports` for step C3). Get the Admin API
+     access token as Shopify's docs describe at the time
+     (https://shopify.dev/docs/apps/build/authentication-authorization);
+     the process has changed in 2025-26, so check it rather than follow an
+     old tutorial.
+  3. Put the store domain and token in `.env` only
+     (`SHOPIFY_STORE_DOMAIN`, `SHOPIFY_ADMIN_ACCESS_TOKEN`), never in code,
+     chat or commits. Point `DATABASE_URL` at the TEST database.
+  4. Add the store as a merchant on the test DB with its REAL currency and
+     time zone (Shopify admin > Settings > General), and set `MERCHANT_ID`
+     to the same id:
+     `INSERT INTO dim_merchants (merchant_id, store_name, myshopify_domain,
+     currency, timezone) VALUES (2001, 'Dev store', '<shop>.myshopify.com',
+     'EUR', 'Europe/Athens');`
+     A wrong time zone puts every order on the wrong day.
+
+  **B. Orders, refunds, customers**
+  1. In the dev store, place test orders: one with a customer account, one
+     as a guest WITH an email, one with a discount, one with shipping.
+     Open some through links you build yourself, e.g.
+     `https://<shop>/?utm_source=facebook&utm_medium=paid&utm_campaign=t1`,
+     `...?gclid=test123`, `...?fbclid=test456`, and one by typing the address.
+  2. `python -m etl.extract_shopify`, then check `dim_customers`,
+     `fact_orders`, `fact_refunds`: right local dates, amounts, statuses?
+     Does the guest WITH an email arrive with a customer id (Shopify creates
+     a profile for it)? Note the printed `query cost` lines (tune
+     `ORDERS_PER_PAGE` / `LINE_ITEMS_PER_ORDER` if a page gets near 1,000).
+  3. Refund part of an order in the admin, run again: does the order come
+     back (does its `updatedAt` change on a refund)? One new
+     `fact_refunds` row, status updated, nothing duplicated?
+  4. Edit an order's shipping or customer, run again: refreshed?
+  5. Redaction: create a customer with an order, delete the customer /
+     request data erasure, change the order (add a tag), run again. Is the
+     `customer` object still in the order, or null? (Decides whether the
+     do-not-restore list in "Redact requests" is enough on its own.)
+
+  **C. Visit data and reports**
+  1. For the link orders of B1: what do `source`, the UTM tags,
+     `*_ad_click` and `attribution_ready` hold? Which channel does
+     `view_channel_summary` show? Do test orders get visit data at all
+     (Shopify's docs leave test orders out of one journey field)?
+  2. How long until `ready` turns true, and does the order's `updatedAt`
+     change when it does? Does a one-visit order have `lastVisit` filled, or
+     only `firstVisit`? If only first, add a first-visit fallback to the
+     view ("Channel attribution: follow-ups").
+  3. Compare our Net Sales and Orders with Shopify Analytics for the same
+     days ("Compare our numbers with Shopify's own reports").
+  4. Merge two customer profiles that both have orders, run again
+     ("Customer profile merges").
+
+  Keep the dev store: re-run this list after any change to the sync or a
+  view.
 - [ ] **Move the Shopify ETL from the REST to the GraphQL Admin API (launch
   blocker).** CODE DONE 2026-11-19 (offline tests pass, queries validated
   against the 2026-10 schema). Still open, needs a dev store:
@@ -178,7 +215,7 @@ After launch, each becomes its own `V` file.
     current values and keys.
   - Keep the existing tests' behaviour (guests, local dates, refunds, Decimal
     money, which columns the upsert refreshes) and swap the mocked payloads to GraphQL.
-  - Do it together with the development-store test above, so the two
+  - Do it together with the "Dev store test: runbook" above, so the two
     versions can be compared on the same orders.
   - Tip: Shopify's Dev MCP server (docs search and GraphQL query validation
     for AI agents, no account needed) helps here:
@@ -238,9 +275,8 @@ After launch, each becomes its own `V` file.
 - [ ] **Product soft delete.** Add `dim_products.deleted_at` (or
   `is_active`) so products removed in Shopify are marked instead of deleted
   (rules.md §1 forbids hard deletes in production).
-- [ ] **`channel` default.** `fact_ad_spend_daily.channel` still defaults to
-  `'Meta'`, which mislabels a row whose loader forgets the channel. Make it
-  `NOT NULL` with no default, like `currency` (rules.md §3, "No Silent
+- [x] **`channel` default.** Done 2026-11-22: `fact_ad_spend_daily.channel`
+  is `NOT NULL` with no default, like `currency` (rules.md §3, "No Silent
   Defaults").
 - [ ] **Missing loads.** Load line items, customers and products from
   Shopify, and compute `cogs_total` and `shipping_cost` (see "Product and
@@ -403,7 +439,8 @@ decided yet. Discuss before starting the items below.
      double-counts a customer who ordered on two days.
   Once data volumes justify it, serve months from a materialized view (see
   "Rollups").
-- [ ] **Test that proves the metric math (launch blocker).** No test checks
+- [x] **Test that proves the metric math (launch blocker).** Done
+  2026-11-22: tests/test_metric_views.py (all three views). No test checks
   that `view_daily_summary` and `view_customer_metrics` compute the formulas
   in docs/metrics-for-merchants.md. On the TEST database only: insert a few
   known orders, refunds and ad spend for two merchants, read both views, and

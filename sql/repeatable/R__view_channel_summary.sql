@@ -37,7 +37,8 @@
 -- Channel rules (an order's LAST visit; first match wins). "Paid medium" =
 -- utm_medium is cpc, ppc, cpm, ad, ads, or starts or ends with "paid"
 -- (paid, paid_social, paidsearch, social_paid, ...), any letter case, but
--- NOT a negation (unpaid, nonpaid, non_paid, non-paid, not_paid, ...).
+-- NOT a negation or another word (unpaid, nonpaid, non_paid, non-paid,
+-- not_paid, prepaid, ...).
 --   Google   ad click id gclid / gbraid / wbraid (Google adds these only to
 --            AD clicks), or utm_source google / youtube with a paid medium.
 --   TikTok   ad click id ttclid (TikTok ads only), or utm_source tiktok with
@@ -112,8 +113,9 @@ CREATE VIEW view_channel_summary AS
             SELECT COALESCE(
                 m IN ('cpc', 'ppc', 'cpm', 'ad', 'ads')
                 OR ((m LIKE 'paid%' OR m LIKE '%paid')
-                    -- "unpaid", "non_paid", "not-paid" end with "paid" too.
-                    AND m !~ '(un|non|not)[ _-]?paid'),
+                    -- "unpaid", "non_paid", "not-paid", "prepaid" end
+                    -- with "paid" too.
+                    AND m !~ '(un|non|not|pre)[ _-]?paid'),
                 FALSE)                                          AS is_paid
             FROM (SELECT lower(o.last_visit_utm_medium) AS m) medium
         ) p

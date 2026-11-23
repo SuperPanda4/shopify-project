@@ -58,6 +58,7 @@ The made-up store (merchant A = 990001, shop currency EUR):
     O9  guest  paid  gross 20   direct visit                          -> Other
     O10 guest  paid  gross 10   gclid, but visit data not ready yet   -> Unknown
     O11 guest  paid  gross 15   utm facebook / "unpaid" (organic post) -> Other
+    O12 guest  paid  gross 5    utm google / "prepaid" (not an ad)    -> Other
     ads Google 40 EUR (1,000 views, 20 clicks, claims 3 sales worth 150)
         Meta   25 EUR (2,000 views, 50 clicks, claims 2 sales worth 120)
         TikTok 10 USD (500 views, 5 clicks, claims 1 sale worth 40 USD):
@@ -151,6 +152,7 @@ def _insert_store(cur) -> None:
         (A, 9, None, D_MAR07, "paid",               "20",  "0",  "0", "0", "5",  "0"),
         (A, 10, None, D_MAR07, "paid",              "10",  "0",  "0", "0", "2",  "0"),
         (A, 11, None, D_MAR07, "paid",              "15",  "0",  "0", "0", "3",  "0"),
+        (A, 12, None, D_MAR07, "paid",              "5",   "0",  "0", "0", "1",  "0"),
         # Merchant B: same ids, different tenant, big numbers.
         (B, 1, 1,    D_JAN10, "partially_refunded", "1000", "0", "0", "0", "100", "0"),
     ]
@@ -180,6 +182,8 @@ def _insert_store(cur) -> None:
         (10, "Google",   None,       None,          "gclid",  False),
         # "unpaid" ends with "paid" but is NOT a paid medium.
         (11, "Facebook", "facebook", "unpaid",      None,     True),
+        # "prepaid" ends with "paid" too, and is not an ad either.
+        (12, "Google",   "google",   "prepaid",     None,     True),
     ]
     cur.executemany(
         "UPDATE fact_orders SET last_visit_source = %s, last_visit_utm_source = %s,"
@@ -382,7 +386,7 @@ def test_each_order_lands_in_its_channel(cur):
     assert set(ch) == {"Google", "Meta", "TikTok", "Other", "Unknown"}
     assert ch["Google"]["orders"] == 1
     assert ch["Meta"]["orders"] == 1
-    assert ch["Other"]["orders"] == 3
+    assert ch["Other"]["orders"] == 4
     assert ch["Unknown"]["orders"] == 1
     assert ch["TikTok"]["orders"] == 0          # spend but no order proven
 
@@ -447,7 +451,7 @@ def test_channels_without_ads_have_no_cost_ratios(cur):
         assert ch[name]["cost_per_order"] is None
         assert ch[name]["roas"] is None
         assert ch[name]["platform_revenue"] is None     # no platform row at all
-    assert ch["Other"]["net_sales"] == Decimal("65.00")     # 30 + 20 + 15
+    assert ch["Other"]["net_sales"] == Decimal("70.00")     # 30 + 20 + 15 + 5
     assert ch["Unknown"]["net_sales"] == Decimal("10.00")
 
 
