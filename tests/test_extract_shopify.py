@@ -79,6 +79,15 @@ TEST_TIMEZONE = "America/New_York"
 TEST_MERCHANT_ID = 42
 
 
+@pytest.fixture(autouse=True)
+def _fixed_test_token():
+    """Every sync test uses a fixed token, so no token request is made and
+    _FakeShopify only sees GraphQL queries. The token tests below switch to
+    the client-credentials path themselves."""
+    with mock.patch.object(shopify, "STATIC_ACCESS_TOKEN", "test-token"):
+        yield
+
+
 # --- Fake GraphQL payloads ---------------------------------------------------
 def _money(amount):
     """A GraphQL MoneyBag: {"shopMoney": {"amount": "25.00"}}."""
@@ -740,3 +749,89 @@ def test_orders_query_asks_for_the_journey():
     assert "customerJourneySummary" in shopify.ORDERS_QUERY
     for field in ("ready", "firstVisit", "lastVisit", "landingPage", "utmParameters"):
         assert field in shopify.ORDERS_QUERY
+
+
+# --- Access token (client credentials) ----------------------------------------
+
+def _token_answer(token="tok-1", scope="read_orders,read_customers,read_reports",
+                  expires_in=86399, status=200):
+    response = mock.Mock(status_code=status)
+    response.json.return_value = {"access_token": token, "scope": scope, "expires_in": expires_in}
+    return response
+
+
+@pytest.fixture
+def client_credentials():
+    """Client-credentials mode: no fixed token, an id + secret, empty cache."""
+    with mock.patch.object(shopify, "STATIC_ACCESS_TOKEN", None),          mock.patch.object(shopify, "CLIENT_ID", "id-123"),          mock.patch.object(shopify, "CLIENT_SECRET", "secret-xyz"),          mock.patch.object(shopify, "SHOPIFY_DOMAIN", "dev.myshopify.com"),          mock.patch.object(shopify, "TOKEN_URL", "https://dev.myshopify.com/admin/oauth/access_token"),          mock.patch.dict(shopify._token_cache, {"token": None, "renew_at": 0.0}):
+        yield
+
+
+def test_fixed_token_is_used_without_a_token_request():
+    with mock.patch.object(shopify.requests, "post") as post:
+        assert shopify.access_token() == "test-token"
+    post.assert_not_called()
+
+
+def test_token_request_sends_the_credentials_as_a_form(client_credentials):
+    with mock.patch.object(shopify.requests, "post", return_value=_token_answer()) as post:
+        assert shopify.access_token() == "tok-1"
+    url = post.call_args.args[0]
+    form = post.call_args.kwargs["data"]
+    assert url == "https://dev.myshopify.com/admin/oauth/access_token"
+    assert form == {"grant_type": "client_credentials",
+                    "client_id": "id-123", "client_secret": "secret-xyz"}
+    assert "scope" not in form          # Shopify ignores it; we never send it
+
+
+def test_token_is_cached_until_shortly_before_it_expires(client_credentials):
+    """Fetched at t=0, valid 86399 s: reused at t=1 h, renewed 10 min early."""
+    answers = [_token_answer("tok-1"), _token_answer("tok-2")]
+    with mock.patch.object(shopify.requests, "post", side_effect=answers) as post,          mock.patch.object(shopify.time, "monotonic") as clock:
+        clock.return_value = 0.0
+        assert shopify.access_token() == "tok-1"
+        clock.return_value = 3600.0
+        assert shopify.access_token() == "tok-1"          # cached, no new request
+        assert post.call_count == 1
+        clock.return_value = 86399 - shopify.TOKEN_REFRESH_MARGIN_SECONDS + 1
+        assert shopify.access_token() == "tok-2"          # renewed before expiry
+        assert post.call_count == 2
+
+
+def test_failed_token_request_names_the_cause_not_the_secret(client_credentials):
+    with mock.patch.object(shopify.requests, "post", return_value=_token_answer(status=401)):
+        with pytest.raises(RuntimeError) as err:
+            shopify.access_token()
+    assert "HTTP 401" in str(err.value)
+    assert "secret-xyz" not in str(err.value) and "id-123" not in str(err.value)
+
+
+def test_missing_credentials_fail_with_a_clear_message(client_credentials):
+    with mock.patch.object(shopify, "CLIENT_SECRET", None),          mock.patch.object(shopify.requests, "post") as post:
+        with pytest.raises(ValueError, match="SHOPIFY_CLIENT_SECRET"):
+            shopify.access_token()
+    post.assert_not_called()
+
+
+def test_missing_scope_is_warned_about(client_credentials, capsys):
+    with mock.patch.object(shopify.requests, "post",
+                           return_value=_token_answer(scope="read_orders")):
+        shopify.access_token()
+    out = capsys.readouterr().out
+    assert "WARNING" in out and "read_customers" in out
+    assert "tok-1" not in out                             # the token is never printed
+
+
+def test_graphql_request_sends_the_fetched_token(client_credentials):
+    calls = []
+
+    def fake_post(url, headers=None, json=None, data=None, timeout=None):
+        calls.append((url, headers))
+        if url.endswith("/oauth/access_token"):
+            return _token_answer("tok-9")
+        return _ok({"data": {"shop": {"name": "x"}}})
+
+    with mock.patch.object(shopify.requests, "post", side_effect=fake_post):
+        shopify.graphql_request("query { shop { name } }", {}, TEST_MERCHANT_ID)
+    graphql_headers = [h for (u, h) in calls if u.endswith("graphql.json")][0]
+    assert graphql_headers["X-Shopify-Access-Token"] == "tok-9"

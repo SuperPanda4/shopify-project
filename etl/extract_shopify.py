@@ -26,15 +26,86 @@ from zoneinfo import ZoneInfo
 from etl.db import get_db_connection, get_merchant_id
 
 SHOPIFY_DOMAIN = os.getenv("SHOPIFY_STORE_DOMAIN")
-ACCESS_TOKEN = os.getenv("SHOPIFY_ADMIN_ACCESS_TOKEN")
 # Shopify supports each version ~12 months; update it every few months.
 API_VERSION = os.getenv("SHOPIFY_API_VERSION", "2026-10")
 GRAPHQL_URL = f"https://{SHOPIFY_DOMAIN}/admin/api/{API_VERSION}/graphql.json"
 
-HEADERS = {
-    "X-Shopify-Access-Token": ACCESS_TOKEN,
-    "Content-Type": "application/json"
-}
+
+# --- Access token -------------------------------------------------------------
+# Every request carries an access token (X-Shopify-Access-Token). Two ways to
+# get one, picked by what is set in the environment:
+#   1. SHOPIFY_CLIENT_ID + SHOPIFY_CLIENT_SECRET (the Dev Dashboard app's
+#      credentials): the "client credentials" grant. We POST them to the
+#      store and get a token valid for 24 hours (expires_in 86399). It works
+#      for apps used only by stores in the app's own organization, e.g. our
+#      dev store. No refresh token: asking again gives a new one.
+#      https://shopify.dev/docs/apps/build/dev-dashboard/get-api-access-tokens
+#   2. SHOPIFY_ADMIN_ACCESS_TOKEN: a fixed token (older custom apps). Used
+#      instead of 1 when it is set and not empty.
+# Neither the secret nor any token is ever printed or logged.
+# Public apps installed by other merchants get their token through the
+# install flow instead (docs/todo.md "Launch: app install, store tokens").
+STATIC_ACCESS_TOKEN = os.getenv("SHOPIFY_ADMIN_ACCESS_TOKEN") or None
+CLIENT_ID = os.getenv("SHOPIFY_CLIENT_ID")
+CLIENT_SECRET = os.getenv("SHOPIFY_CLIENT_SECRET")
+TOKEN_URL = f"https://{SHOPIFY_DOMAIN}/admin/oauth/access_token"
+# Ask for a new token this long BEFORE the old one expires, so a token never
+# runs out in the middle of a sync (a page takes seconds, a run minutes).
+TOKEN_REFRESH_MARGIN_SECONDS = 600
+# What the sync needs. The token carries whatever the store GRANTED to the
+# app (Shopify ignores a "scope" sent in the request), so we check the
+# granted list in the answer and warn early instead of failing on page 1.
+REQUIRED_SCOPES = ("read_orders", "read_customers")
+# The cached token: {"token": str or None, "renew_at": time.monotonic() value}.
+_token_cache = {"token": None, "renew_at": 0.0}
+
+
+def access_token() -> str:
+    """The token for the next request: the fixed one if set, otherwise a
+    cached client-credentials token, fetched again shortly before it expires.
+
+    Example: fetched at 09:00 with expires_in 86399 -> reused until about
+    08:50 the next day (24 h minus TOKEN_REFRESH_MARGIN_SECONDS), then a new
+    one is fetched."""
+    if STATIC_ACCESS_TOKEN:
+        return STATIC_ACCESS_TOKEN
+    if _token_cache["token"] and time.monotonic() < _token_cache["renew_at"]:
+        return _token_cache["token"]
+    if not (SHOPIFY_DOMAIN and CLIENT_ID and CLIENT_SECRET):
+        raise ValueError(
+            "Set SHOPIFY_STORE_DOMAIN, SHOPIFY_CLIENT_ID and SHOPIFY_CLIENT_SECRET "
+            "(or SHOPIFY_ADMIN_ACCESS_TOKEN) in .env; see README 'Environment Variables'."
+        )
+    # Form-encoded, as Shopify's docs show. No "scope" field on purpose.
+    response = requests.post(TOKEN_URL, data={
+        "grant_type": "client_credentials",
+        "client_id": CLIENT_ID,
+        "client_secret": CLIENT_SECRET,
+    }, timeout=60)
+    if response.status_code != 200:
+        # Status only: the body is not needed to act, and nothing secret is
+        # echoed. 400/401 usually = wrong id/secret, or the app is not
+        # installed on this store; 404 = wrong SHOPIFY_STORE_DOMAIN.
+        raise RuntimeError(
+            f"[shopify] token request to {SHOPIFY_DOMAIN} failed: HTTP {response.status_code}. "
+            "Check SHOPIFY_CLIENT_ID / SHOPIFY_CLIENT_SECRET, SHOPIFY_STORE_DOMAIN, and that "
+            "the app is installed on this store."
+        )
+    body = response.json()
+    granted = {s.strip() for s in (body.get("scope") or "").split(",") if s.strip()}
+    missing = [s for s in REQUIRED_SCOPES if s not in granted]
+    if missing:
+        print(f"[shopify] WARNING the store granted this app {sorted(granted)}; missing "
+              f"{missing}. Add them to the app version and approve them on the store.")
+    _token_cache["token"] = body["access_token"]
+    _token_cache["renew_at"] = (time.monotonic() + float(body.get("expires_in") or 0)
+                                - TOKEN_REFRESH_MARGIN_SECONDS)
+    return _token_cache["token"]
+
+
+def _headers() -> dict:
+    """Request headers with the current access token."""
+    return {"X-Shopify-Access-Token": access_token(), "Content-Type": "application/json"}
 
 
 CENT = Decimal("0.01")
@@ -299,7 +370,7 @@ def graphql_request(query: str, variables: dict, merchant_id: int) -> dict:
          so checking the status alone would miss them.
     After the last attempt the error is raised, the current page is rolled
     back by the caller, and pages committed before it stay loaded.
-    The access token travels in HEADERS and is never printed.
+    The access token travels in the headers (_headers) and is never printed.
     """
     # Slow down BEFORE the bucket runs dry, instead of waiting for Shopify
     # to refuse this request with THROTTLED.
@@ -313,7 +384,7 @@ def graphql_request(query: str, variables: dict, merchant_id: int) -> dict:
         last_attempt = attempt == MAX_ATTEMPTS - 1
         response = None
         try:
-            response = requests.post(GRAPHQL_URL, headers=HEADERS,
+            response = requests.post(GRAPHQL_URL, headers=_headers(),
                                      json={"query": query, "variables": variables}, timeout=60)
         except (requests.ConnectionError, requests.Timeout) as exc:
             if last_attempt:
