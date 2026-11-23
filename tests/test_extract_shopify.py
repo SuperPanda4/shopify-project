@@ -156,8 +156,12 @@ class _FakeShopify:
     all_refunds:      {order gid: [refund, ...]} for OrderRefunds
     """
 
-    def __init__(self, pages, refund_lines=None, more_line_items=None, all_refunds=None):
+    def __init__(self, pages, refund_lines=None, more_line_items=None, all_refunds=None,
+                 shop=None):
         self.pages = pages
+        # Answer to StoreSettings (check_store_settings). The default matches
+        # the merchant row of tests/test_extract_shopify_db.py.
+        self.shop = shop if shop is not None else {"currencyCode": "EUR", "ianaTimezone": "Europe/Athens"}
         self.refund_lines = refund_lines or {}
         self.more_line_items = more_line_items or {}
         self.all_refunds = all_refunds or {}
@@ -166,6 +170,8 @@ class _FakeShopify:
 
     def __call__(self, url, headers=None, json=None, timeout=None):
         query, variables = json["query"], json["variables"]
+        if "StoreSettings" in query:
+            return _ok({"data": {"shop": self.shop}})
         if "OrderRefunds" in query:
             self.refund_list_requests.append(variables["id"])
             return _ok({"data": {"order": {"refunds": self.all_refunds[variables["id"]]}}})
@@ -203,7 +209,7 @@ def _run(fake, timezone=TEST_TIMEZONE, conn=None, execute_side_effect=None):
     with mock.patch.object(shopify.requests, "post", side_effect=fake), \
          mock.patch.object(shopify, "get_db_connection", return_value=conn or mock.MagicMock()), \
          mock.patch.object(shopify, "get_merchant_id", return_value=TEST_MERCHANT_ID), \
-         mock.patch.object(shopify, "get_merchant_timezone", return_value=timezone), \
+         mock.patch.object(shopify, "check_store_settings", return_value=timezone), \
          mock.patch.object(shopify, "execute_values", side_effect=execute_side_effect or _capture):
         shopify.extract_and_load_orders(days_back=1)
     return captured
@@ -664,6 +670,72 @@ def test_success_commits_and_closes_without_rollback(capsys):
     conn.rollback.assert_not_called()
     conn.close.assert_called_once()
     assert "1 page(s), 2 orders" in capsys.readouterr().out
+
+
+# --- Store settings check (currency and time zone) ---------------------------
+# check_store_settings compares our dim_merchants copy with Shopify's shop
+# settings at the start of every run. A fake cursor returns our copy.
+
+class _SettingsCursor:
+    """Cursor stand-in: SELECT returns `stored`; UPDATEs are recorded."""
+
+    def __init__(self, stored):
+        self.stored = stored
+        self.updates = []
+        self._last = None
+
+    def execute(self, sql, params=None):
+        self._last = sql
+        if sql.lstrip().startswith("UPDATE"):
+            self.updates.append(params)
+
+    def fetchone(self):
+        return self.stored
+
+
+def _check_settings(stored, shop):
+    """Run check_store_settings with our copy `stored` and Shopify answering `shop`."""
+    cur = _SettingsCursor(stored)
+    fake = _FakeShopify([], shop=shop)
+    with mock.patch.object(shopify.requests, "post", side_effect=fake):
+        tz = shopify.check_store_settings(cur, TEST_MERCHANT_ID)
+    return tz, cur.updates
+
+
+def test_settings_unchanged_returns_timezone_and_updates_nothing():
+    tz, updates = _check_settings(("EUR", "Europe/Athens"),
+                                  {"currencyCode": "EUR", "ianaTimezone": "Europe/Athens"})
+    assert tz == "Europe/Athens"
+    assert updates == []
+
+
+def test_settings_timezone_change_is_followed_and_saved(capsys):
+    """The merchant moved the store to Berlin time: use it and update our copy."""
+    tz, updates = _check_settings(("EUR", "Europe/Athens"),
+                                  {"currencyCode": "EUR", "ianaTimezone": "Europe/Berlin"})
+    assert tz == "Europe/Berlin"
+    assert updates == [("Europe/Berlin", TEST_MERCHANT_ID)]
+    assert "time zone changed" in capsys.readouterr().out
+
+
+def test_settings_currency_change_stops_the_sync():
+    """EUR store switched to USD: loading would mix USD orders with EUR ones."""
+    with pytest.raises(RuntimeError, match="currency changed from EUR to USD"):
+        _check_settings(("EUR", "Europe/Athens"),
+                        {"currencyCode": "USD", "ianaTimezone": "Europe/Athens"})
+
+
+@pytest.mark.parametrize("shop", [{}, {"currencyCode": "EUR"}, {"ianaTimezone": "Europe/Athens"}])
+def test_settings_missing_values_stop_the_sync(shop):
+    with pytest.raises(RuntimeError, match="no currency or time zone"):
+        _check_settings(("EUR", "Europe/Athens"), shop)
+
+
+def test_settings_unknown_merchant_stops_before_asking_shopify():
+    fake = _FakeShopify([])
+    with mock.patch.object(shopify.requests, "post", side_effect=fake) as post,             pytest.raises(ValueError, match="not found in dim_merchants"):
+        shopify.check_store_settings(_SettingsCursor(None), TEST_MERCHANT_ID)
+    post.assert_not_called()
 
 
 # --- Where the buyer came from (customerJourneySummary) -----------------------

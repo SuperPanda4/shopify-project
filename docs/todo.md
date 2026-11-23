@@ -108,7 +108,8 @@ After launch, each becomes its own `V` file.
     `guest_orders`. Exact once a merchant's full history is loaded (first
     load, `read_all_orders`). Existing databases keep a leftover
     `is_first_order` column until the pre-launch rebuild (SOP §4a); nothing
-    reads or writes it.
+    reads or writes it. Dropped from the test DB on 2026-11-23
+    (`ALTER TABLE fact_orders DROP COLUMN IF EXISTS is_first_order`).
   - [x] Money is parsed with `Decimal`, and requests retry on HTTP 429 / 5xx
     and network errors (`shopify_get`, honoring `Retry-After`).
   (Connections are now closed in `try/finally`, with rollback on failure.)
@@ -512,6 +513,19 @@ decided yet. Discuss before starting the items below.
      the channel. Also check how soon `ready` turns true (an order is
      re-read on every sync while it was updated in the last 7 days, so a
      journey that is not ready yet is filled in on a later run).
+     **Dev store run 2026-11-23 (orders #1001–#1010):**
+     - UTM tags work: `utm_source=facebook&utm_medium=paid` arrived in
+       `lastVisit.utmParameters` and the order was credited to Meta.
+     - **Click ids did NOT arrive:** Shopify stored `landingPage` WITHOUT the
+       query string (`https://<shop>/`), also for the UTM order, so
+       `?gclid=test123` was lost and the Google order shows as Other. Find
+       out whether Shopify always strips the query from `landingPage` (then
+       Google/TikTok detection by click id never works and we need another
+       field or UTMs for Google too) or only on a password-protected dev
+       store / without cookie consent.
+     - The dev store password page becomes the first visit's landing page
+       (`/password`); enter the password first, then open the test link.
+     - `ready` was still false ~30 minutes after two orders; re-sync later.
   2. **Tell merchants to tag their ads.** Meta: add URL parameters
      `utm_source=facebook&utm_medium=paid` (or `{{site_source_name}}`) to
      every ad; Google: keep auto-tagging on; TikTok: keep `ttclid` / add

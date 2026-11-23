@@ -419,19 +419,73 @@ def graphql_request(query: str, variables: dict, merchant_id: int) -> dict:
     raise AssertionError("unreachable")  # every path above returns or raises
 
 
-def get_merchant_timezone(cur, merchant_id: int) -> str:
-    """The merchant's IANA timezone from dim_merchants (e.g. 'America/New_York').
+# --- Store settings check -----------------------------------------------------
+# dim_merchants keeps a copy of two store settings that label our numbers:
+# the currency (what every amount is in) and the time zone (which day an
+# order belongs to). A merchant can change both in Shopify (Settings ->
+# General -> Store defaults), and our copy would silently go stale. So every
+# run asks Shopify first (~1 query point) and compares:
+#   - currency changed  -> STOP. Old rows are in the old currency, new rows
+#                          would be in the new one, and nothing tells them
+#                          apart; adding them up would be wrong. A person
+#                          must decide what to do (docs/todo.md).
+#   - time zone changed -> follow Shopify: update dim_merchants and warn.
+#                          New orders get dates in the new zone. Orders
+#                          already loaded keep their dates (order_date is
+#                          fixed once loaded), so days around the switch may
+#                          be cut differently; the warning says so.
+STORE_SETTINGS_QUERY = """
+query StoreSettings {
+  shop { currencyCode ianaTimezone }
+}
+"""
 
-    Business dates (order_date, refund_date) are the merchant's LOCAL dates,
-    so they are derived from this timezone, never from whatever offset an API
-    happens to send. Raises if the merchant is missing: loading orders for an
-    unknown tenant would fail on the foreign key anyway.
+
+def compare_store_settings(merchant_id: int, stored_currency: str, stored_timezone: str,
+                           shop: dict) -> str:
+    """Decide what to do when our copy and Shopify's settings differ.
+
+    Returns the time zone to use for this run (Shopify's). Raises
+    RuntimeError if the currency differs or Shopify sent no value.
+    Example: stored ('EUR', 'Europe/Athens'), Shopify ('EUR', 'Europe/Berlin')
+    -> returns 'Europe/Berlin'; Shopify ('USD', ...) -> raises.
     """
-    cur.execute("SELECT timezone FROM dim_merchants WHERE merchant_id = %s", (merchant_id,))
+    shop_currency = shop.get("currencyCode")
+    shop_timezone = shop.get("ianaTimezone")
+    if not shop_currency or not shop_timezone:
+        raise RuntimeError(f"Merchant {merchant_id}: Shopify sent no currency or time zone; "
+                           "not loading (amounts or dates could be mislabelled).")
+    if shop_currency != stored_currency:
+        raise RuntimeError(
+            f"Merchant {merchant_id}: store currency changed from {stored_currency} to "
+            f"{shop_currency} in Shopify. Not loading, because new orders would be mixed "
+            f"with {stored_currency} orders. Decide how to handle it first (docs/todo.md).")
+    return shop_timezone
+
+
+def check_store_settings(cur, merchant_id: int) -> str:
+    """Compare dim_merchants with Shopify's current settings; return the time zone.
+
+    Reads our copy (currency, timezone), asks Shopify (STORE_SETTINGS_QUERY),
+    and applies compare_store_settings. If only the time zone changed, it is
+    updated in dim_merchants (the caller commits) and a warning is printed.
+    """
+    cur.execute("SELECT currency, timezone FROM dim_merchants WHERE merchant_id = %s",
+                (merchant_id,))
     row = cur.fetchone()
-    if not row or not row[0]:
-        raise ValueError(f"Merchant {merchant_id} not found in dim_merchants (or has no timezone).")
-    return row[0]
+    if not row or not row[0] or not row[1]:
+        raise ValueError(f"Merchant {merchant_id} not found in dim_merchants "
+                         "(or has no currency/timezone).")
+    stored_currency, stored_timezone = row
+    shop = graphql_request(STORE_SETTINGS_QUERY, {}, merchant_id).get("shop") or {}
+    tz_name = compare_store_settings(merchant_id, stored_currency, stored_timezone, shop)
+    if tz_name != stored_timezone:
+        print(f"[shopify] WARNING merchant {merchant_id}: time zone changed from "
+              f"{stored_timezone} to {tz_name} in Shopify. Updated dim_merchants; new "
+              f"orders use {tz_name}, orders already loaded keep their dates.")
+        cur.execute("UPDATE dim_merchants SET timezone = %s WHERE merchant_id = %s",
+                    (tz_name, merchant_id))
+    return tz_name
 
 
 def local_date(timestamp: str, tz_name: str) -> date:
@@ -680,8 +734,10 @@ def extract_and_load_orders(days_back=7):
     try:
         with conn.cursor() as cur:
             # Read once per run: every order of this store uses the same timezone.
-            tz_name = get_merchant_timezone(cur, merchant_id)
-            # End the read's transaction now. Otherwise the connection sits
+            # Also checks our copy against Shopify's settings (stops if the
+            # currency changed, follows a time zone change).
+            tz_name = check_store_settings(cur, merchant_id)
+            # End the read's transaction now (and save a time zone update). Otherwise the connection sits
             # "idle in transaction" through the first page's Shopify requests
             # and pauses (up to a minute), which some databases cut off.
             conn.commit()
