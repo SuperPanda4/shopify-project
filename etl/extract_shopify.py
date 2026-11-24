@@ -20,7 +20,7 @@ from decimal import ROUND_HALF_UP, Decimal
 from psycopg2.extras import execute_values
 from datetime import date, datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlsplit
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 # Shared helpers: DB connection from DATABASE_URL, tenant id from MERCHANT_ID.
 from etl.db import get_db_connection, get_merchant_id
@@ -113,15 +113,30 @@ def access_token() -> str:
             "Check SHOPIFY_CLIENT_ID / SHOPIFY_CLIENT_SECRET, SHOPIFY_STORE_DOMAIN, and that "
             "the app is installed on this store."
         )
-    body = response.json()
+    # A 200 answer we cannot use gets a clear error naming the store (never
+    # the body, which would contain the token).
+    try:
+        body = response.json()
+        token = body["access_token"]
+    except (ValueError, KeyError, TypeError):
+        raise RuntimeError(f"[shopify] token answer from {SHOPIFY_DOMAIN} is not usable "
+                           "(not JSON, or no access_token).") from None
+    # Without a real lifetime the cache would expire at once and a new token
+    # would be fetched before EVERY request. Stop instead of doing that silently.
+    try:
+        expires_in = float(body.get("expires_in") or 0)
+    except (TypeError, ValueError):
+        expires_in = 0.0
+    if expires_in <= TOKEN_REFRESH_MARGIN_SECONDS:
+        raise RuntimeError(f"[shopify] token answer from {SHOPIFY_DOMAIN} has no usable "
+                           f"expires_in (got {body.get('expires_in')!r}).")
     granted = {s.strip() for s in (body.get("scope") or "").split(",") if s.strip()}
     missing = [s for s in REQUIRED_SCOPES if s not in granted]
     if missing:
         print(f"[shopify] WARNING the store granted this app {sorted(granted)}; missing "
               f"{missing}. Add them to the app version and approve them on the store.")
-    _token_cache["token"] = body["access_token"]
-    _token_cache["renew_at"] = (time.monotonic() + float(body.get("expires_in") or 0)
-                                - TOKEN_REFRESH_MARGIN_SECONDS)
+    _token_cache["token"] = token
+    _token_cache["renew_at"] = time.monotonic() + expires_in - TOKEN_REFRESH_MARGIN_SECONDS
     return _token_cache["token"]
 
 
@@ -405,8 +420,12 @@ def graphql_request(query: str, variables: dict, merchant_id: int) -> dict:
     for attempt in range(MAX_ATTEMPTS):
         last_attempt = attempt == MAX_ATTEMPTS - 1
         response = None
+        # Get the token OUTSIDE the try: access_token() already retries its own
+        # temporary errors. Inside the try, its final network error would be
+        # caught here and retried again (5 x 5 = 25 token requests).
+        headers = _headers()
         try:
-            response = requests.post(GRAPHQL_URL, headers=_headers(),
+            response = requests.post(GRAPHQL_URL, headers=headers,
                                      json={"query": query, "variables": variables}, timeout=60)
         except (requests.ConnectionError, requests.Timeout) as exc:
             if last_attempt:
@@ -482,16 +501,28 @@ def compare_store_settings(merchant_id: int, stored_currency: str, stored_timezo
             f"Merchant {merchant_id}: store currency changed from {stored_currency} to "
             f"{shop_currency} in Shopify. Not loading, because new orders would be mixed "
             f"with {stored_currency} orders. Decide how to handle it first (docs/todo.md).")
+    # Check that Python knows the zone BEFORE it is saved to dim_merchants;
+    # otherwise the bad name would be stored and fail later in local_date.
+    try:
+        ZoneInfo(shop_timezone)
+    except (ZoneInfoNotFoundError, ValueError):
+        raise RuntimeError(f"Merchant {merchant_id}: Shopify's time zone {shop_timezone!r} "
+                           "is unknown to Python; not loading.") from None
     return shop_timezone
 
 
 def check_store_settings(cur, merchant_id: int) -> str:
     """Compare dim_merchants with Shopify's current settings; return the time zone.
 
-    Reads our copy (currency, timezone), asks Shopify (STORE_SETTINGS_QUERY),
-    and applies compare_store_settings. If only the time zone changed, it is
-    updated in dim_merchants (the caller commits) and a warning is printed.
+    Asks Shopify (STORE_SETTINGS_QUERY) FIRST, then reads our copy (currency,
+    timezone) and applies compare_store_settings. That order matters: the
+    SELECT opens a database transaction, and it must not stay open while we
+    wait for Shopify (token fetch, retries), which can take a minute; the
+    caller commits right after this returns. If only the time zone changed,
+    it is updated in dim_merchants (the caller commits) and a warning is
+    printed.
     """
+    shop = graphql_request(STORE_SETTINGS_QUERY, {}, merchant_id).get("shop") or {}
     cur.execute("SELECT currency, timezone FROM dim_merchants WHERE merchant_id = %s",
                 (merchant_id,))
     row = cur.fetchone()
@@ -499,7 +530,6 @@ def check_store_settings(cur, merchant_id: int) -> str:
         raise ValueError(f"Merchant {merchant_id} not found in dim_merchants "
                          "(or has no currency/timezone).")
     stored_currency, stored_timezone = row
-    shop = graphql_request(STORE_SETTINGS_QUERY, {}, merchant_id).get("shop") or {}
     tz_name = compare_store_settings(merchant_id, stored_currency, stored_timezone, shop)
     if tz_name != stored_timezone:
         print(f"[shopify] WARNING merchant {merchant_id}: time zone changed from "
