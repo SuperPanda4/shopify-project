@@ -161,7 +161,9 @@ class _FakeShopify:
         self.pages = pages
         # Answer to StoreSettings (check_store_settings). The default matches
         # the merchant row of tests/test_extract_shopify_db.py.
-        self.shop = shop if shop is not None else {"currencyCode": "EUR", "ianaTimezone": "Europe/Athens"}
+        self.shop = shop if shop is not None else {
+            "myshopifyDomain": "sync-db-test.myshopify.com",
+            "currencyCode": "EUR", "ianaTimezone": "Europe/Athens"}
         self.refund_lines = refund_lines or {}
         self.more_line_items = more_line_items or {}
         self.all_refunds = all_refunds or {}
@@ -450,6 +452,19 @@ def test_order_upsert_overwrites_changeable_columns_only():
     assert "order_date" not in update_part
 
 
+def test_refund_upsert_keeps_the_refund_day_once_loaded():
+    """Like order_date: a refund's day never moves (closed months stay
+    closed, e.g. after a store time zone change). Amount and note refresh."""
+    order = _order(82, refunds=[_refund(9082, "2026-11-03T10:00:00Z")])
+    queries = _run(_FakeShopify([[order]], refund_lines={
+        "gid://shopify/Refund/9082": ["5.00"]}))["_queries"]
+    refund_query = next(q for q in queries if "INSERT INTO fact_refunds" in q)
+    update_part = refund_query.split("DO UPDATE SET")[1]
+    assert "refund_amount = EXCLUDED.refund_amount" in update_part
+    assert "refund_date" not in update_part
+    assert "refund_timestamp" not in update_part
+
+
 def test_empty_customer_on_our_order_is_never_filled_back_in():
     """customer_id is refreshed from Shopify EXCEPT when our row has none.
 
@@ -693,9 +708,16 @@ class _SettingsCursor:
         return self.stored
 
 
+SETTINGS_DOMAIN = "dev.myshopify.com"
+
+
 def _check_settings(stored, shop):
-    """Run check_store_settings with our copy `stored` and Shopify answering `shop`."""
-    cur = _SettingsCursor(stored)
+    """Run check_store_settings with our copy `stored` (currency, timezone) and
+    Shopify answering `shop`. Both sides get SETTINGS_DOMAIN unless `shop`
+    names its own myshopifyDomain."""
+    cur = _SettingsCursor((SETTINGS_DOMAIN, *stored))
+    shop = dict(shop)
+    shop.setdefault("myshopifyDomain", SETTINGS_DOMAIN)
     fake = _FakeShopify([], shop=shop)
     with mock.patch.object(shopify.requests, "post", side_effect=fake):
         tz = shopify.check_store_settings(cur, TEST_MERCHANT_ID)
@@ -742,7 +764,7 @@ def test_settings_asks_shopify_before_opening_a_db_transaction():
     """The SELECT starts a transaction; it must not stay open while we wait
     for Shopify. So the Shopify question comes first."""
     steps = []
-    cur = _SettingsCursor(("EUR", "Europe/Athens"))
+    cur = _SettingsCursor(("sync-db-test.myshopify.com", "EUR", "Europe/Athens"))
     real_execute = cur.execute
     cur.execute = lambda sql, params=None: (steps.append("db"), real_execute(sql, params))
     fake = _FakeShopify([])
@@ -754,6 +776,27 @@ def test_settings_asks_shopify_before_opening_a_db_transaction():
     with mock.patch.object(shopify.requests, "post", side_effect=post):
         shopify.check_store_settings(cur, TEST_MERCHANT_ID)
     assert steps == ["shopify", "db"]
+
+
+@pytest.mark.parametrize("shop_domain", ["other-store.myshopify.com", None])
+def test_settings_other_store_stops_before_anything_is_written(shop_domain):
+    """SHOPIFY_STORE_DOMAIN points at another store than MERCHANT_ID's: stop,
+    even though currency matches and only the time zone differs (which would
+    otherwise be written to this merchant's row)."""
+    shop = {"myshopifyDomain": shop_domain, "currencyCode": "EUR",
+            "ianaTimezone": "Europe/Berlin"}
+    cur = _SettingsCursor((SETTINGS_DOMAIN, "EUR", "Europe/Athens"))
+    with mock.patch.object(shopify.requests, "post", side_effect=_FakeShopify([], shop=shop)):
+        with pytest.raises(RuntimeError, match="SHOPIFY_STORE_DOMAIN"):
+            shopify.check_store_settings(cur, TEST_MERCHANT_ID)
+    assert cur.updates == []
+
+
+def test_settings_domain_is_compared_ignoring_case():
+    tz, _ = _check_settings(("EUR", "Europe/Athens"),
+                            {"myshopifyDomain": SETTINGS_DOMAIN.upper(),
+                             "currencyCode": "EUR", "ianaTimezone": "Europe/Athens"})
+    assert tz == "Europe/Athens"
 
 
 def test_settings_unknown_timezone_is_not_saved():

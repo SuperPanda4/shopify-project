@@ -413,6 +413,11 @@ decided yet. Discuss before starting the items below.
   must not stop the others. Needs `extract_shopify.py` to take the
   merchant, domain and token as arguments instead of reading them from
   `.env`.
+  - When one process syncs many stores (or runs for hours), the cached
+    token in `_token_cache` must be per store, and dropped on an HTTP 401
+    from GraphQL (token revoked mid-run), then fetched again once. Today
+    each run is one store and exits, so a 401 just fails that run (PR #18
+    review, 2026-11-24).
 - [ ] **Each store has its own rate-limit bucket**, so stores can sync side
   by side without slowing each other down; one store's syncs still run one
   at a time.

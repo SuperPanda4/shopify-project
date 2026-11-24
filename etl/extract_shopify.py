@@ -466,31 +466,50 @@ def graphql_request(query: str, variables: dict, merchant_id: int) -> dict:
 # order belongs to). A merchant can change both in Shopify (Settings ->
 # General -> Store defaults), and our copy would silently go stale. So every
 # run asks Shopify first (~1 query point) and compares:
+#   - other store       -> STOP. SHOPIFY_STORE_DOMAIN (which store we read)
+#                          and MERCHANT_ID (which label our rows get) are two
+#                          separate settings. If they don't belong together
+#                          (e.g. a copied .env), we would load store A's
+#                          orders as merchant B's and overwrite B's time
+#                          zone. The store's address must equal
+#                          dim_merchants.myshopify_domain before anything is
+#                          written.
 #   - currency changed  -> STOP. Old rows are in the old currency, new rows
 #                          would be in the new one, and nothing tells them
 #                          apart; adding them up would be wrong. A person
 #                          must decide what to do (docs/todo.md).
 #   - time zone changed -> follow Shopify: update dim_merchants and warn.
-#                          New orders get dates in the new zone. Orders
-#                          already loaded keep their dates (order_date is
-#                          fixed once loaded), so days around the switch may
-#                          be cut differently; the warning says so.
+#                          New orders and refunds get dates in the new
+#                          zone. Orders and refunds already loaded keep
+#                          their dates (order_date and refund_date are fixed
+#                          once loaded), so days around the switch may be
+#                          cut differently; the warning says so.
 STORE_SETTINGS_QUERY = """
 query StoreSettings {
-  shop { currencyCode ianaTimezone }
+  shop { myshopifyDomain currencyCode ianaTimezone }
 }
 """
 
 
-def compare_store_settings(merchant_id: int, stored_currency: str, stored_timezone: str,
-                           shop: dict) -> str:
+def compare_store_settings(merchant_id: int, stored_domain: str, stored_currency: str,
+                           stored_timezone: str, shop: dict) -> str:
     """Decide what to do when our copy and Shopify's settings differ.
 
     Returns the time zone to use for this run (Shopify's). Raises
-    RuntimeError if the currency differs or Shopify sent no value.
-    Example: stored ('EUR', 'Europe/Athens'), Shopify ('EUR', 'Europe/Berlin')
-    -> returns 'Europe/Berlin'; Shopify ('USD', ...) -> raises.
+    RuntimeError if the store is not this merchant's, the currency differs,
+    or Shopify sent no value.
+    Example: stored ('a.myshopify.com', 'EUR', 'Europe/Athens'), Shopify
+    ('a.myshopify.com', 'EUR', 'Europe/Berlin') -> returns 'Europe/Berlin';
+    Shopify ('b.myshopify.com', ...) or (..., 'USD', ...) -> raises.
     """
+    # Checked FIRST: if this is another merchant's store, nothing else about
+    # the answer may be used. Shopify domains are lowercase; compare that way.
+    shop_domain = (shop.get("myshopifyDomain") or "").lower()
+    if shop_domain != (stored_domain or "").lower():
+        raise RuntimeError(
+            f"Merchant {merchant_id}: SHOPIFY_STORE_DOMAIN points at store "
+            f"{shop_domain or '(none)'}, but dim_merchants says this merchant is "
+            f"{stored_domain}. Not loading: check SHOPIFY_STORE_DOMAIN and MERCHANT_ID.")
     shop_currency = shop.get("currencyCode")
     shop_timezone = shop.get("ianaTimezone")
     if not shop_currency or not shop_timezone:
@@ -514,8 +533,8 @@ def compare_store_settings(merchant_id: int, stored_currency: str, stored_timezo
 def check_store_settings(cur, merchant_id: int) -> str:
     """Compare dim_merchants with Shopify's current settings; return the time zone.
 
-    Asks Shopify (STORE_SETTINGS_QUERY) FIRST, then reads our copy (currency,
-    timezone) and applies compare_store_settings. That order matters: the
+    Asks Shopify (STORE_SETTINGS_QUERY) FIRST, then reads our copy (domain,
+    currency, timezone) and applies compare_store_settings. That order matters: the
     SELECT opens a database transaction, and it must not stay open while we
     wait for Shopify (token fetch, retries), which can take a minute; the
     caller commits right after this returns. If only the time zone changed,
@@ -523,18 +542,19 @@ def check_store_settings(cur, merchant_id: int) -> str:
     printed.
     """
     shop = graphql_request(STORE_SETTINGS_QUERY, {}, merchant_id).get("shop") or {}
-    cur.execute("SELECT currency, timezone FROM dim_merchants WHERE merchant_id = %s",
-                (merchant_id,))
+    cur.execute("SELECT myshopify_domain, currency, timezone FROM dim_merchants"
+                " WHERE merchant_id = %s", (merchant_id,))
     row = cur.fetchone()
-    if not row or not row[0] or not row[1]:
+    if not row or not all(row):
         raise ValueError(f"Merchant {merchant_id} not found in dim_merchants "
-                         "(or has no currency/timezone).")
-    stored_currency, stored_timezone = row
-    tz_name = compare_store_settings(merchant_id, stored_currency, stored_timezone, shop)
+                         "(or has no domain/currency/timezone).")
+    stored_domain, stored_currency, stored_timezone = row
+    tz_name = compare_store_settings(merchant_id, stored_domain, stored_currency,
+                                     stored_timezone, shop)
     if tz_name != stored_timezone:
         print(f"[shopify] WARNING merchant {merchant_id}: time zone changed from "
               f"{stored_timezone} to {tz_name} in Shopify. Updated dim_merchants; new "
-              f"orders use {tz_name}, orders already loaded keep their dates.")
+              f"orders and refunds use {tz_name}; those already loaded keep their dates.")
         cur.execute("UPDATE dim_merchants SET timezone = %s WHERE merchant_id = %s",
                     (tz_name, merchant_id))
     return tz_name
@@ -789,8 +809,8 @@ def extract_and_load_orders(days_back=7):
             # Also checks our copy against Shopify's settings (stops if the
             # currency changed, follows a time zone change).
             tz_name = check_store_settings(cur, merchant_id)
-            # End the read's transaction now (and save a time zone update). Otherwise the connection sits
-            # "idle in transaction" through the first page's Shopify requests
+            # End the read's transaction now (and save a time zone update).
+            # Otherwise the connection sits "idle in transaction" through the first page's Shopify requests
             # and pauses (up to a minute), which some databases cut off.
             conn.commit()
 
@@ -916,6 +936,9 @@ def extract_and_load_orders(days_back=7):
 
                 # 3. Refunds after their orders (the foreign key needs the order row).
                 # Same transaction, so a page's orders and refunds commit together.
+                # NOT updated on purpose: refund_timestamp / refund_date. Like
+                # order_date, a refund's day is fixed once loaded, so a closed
+                # month never changes (e.g. after a store time zone change).
                 if refund_rows:
                     refund_upsert = """
                     INSERT INTO fact_refunds (
@@ -923,8 +946,6 @@ def extract_and_load_orders(days_back=7):
                         refund_amount, note
                     ) VALUES %s
                     ON CONFLICT (merchant_id, refund_id) DO UPDATE SET
-                        refund_timestamp = EXCLUDED.refund_timestamp,
-                        refund_date = EXCLUDED.refund_date,
                         refund_amount = EXCLUDED.refund_amount,
                         note = EXCLUDED.note;
                     """
