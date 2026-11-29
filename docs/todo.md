@@ -417,7 +417,11 @@ decided yet. Discuss before starting the items below.
     token in `_token_cache` must be per store, and dropped on an HTTP 401
     from GraphQL (token revoked mid-run), then fetched again once. Today
     each run is one store and exits, so a 401 just fails that run (PR #18
-    review, 2026-11-24).
+    review, 2026-11-24). The token messages then also need the
+    `merchant_id` (today they name only the store domain).
+  - Refund days are fixed once loaded (like `order_date`), so a refund row
+    stored with a wrong day (e.g. by an old bug) is not corrected by a
+    re-sync; fixing it takes a manual UPDATE of that row.
 - [ ] **Each store has its own rate-limit bucket**, so stores can sync side
   by side without slowing each other down; one store's syncs still run one
   at a time.
@@ -531,6 +535,16 @@ decided yet. Discuss before starting the items below.
      - The dev store password page becomes the first visit's landing page
        (`/password`); enter the password first, then open the test link.
      - `ready` was still false ~30 minutes after two orders; re-sync later.
+     **Dev store run 2026-11-29 (#1011, #1012), cause confirmed:** every
+     stored `landingPage` lacks its query string, even where Shopify read
+     the UTMs from it, and Shopify's CustomerVisit docs list no field for
+     click ids. `?gclid=test123&utm_source=google&utm_medium=cpc` -> UTMs
+     kept, gclid gone, channel **Google** (via UTMs).
+     `?utm_source=google&utm_medium=cpc&utm_campaign=brand` -> Google, campaign
+     `brand` stored. Ready ~5-10 min after the order. Not checked: what a
+     REAL ad click (referrer google.com) gives in `source` / `sourceType`.
+     Next: tell merchants to add UTMs to Google and TikTok ads too (Google
+     Ads "Final URL suffix"), and decide whether to keep the click-id rule.
   2. **Tell merchants to tag their ads.** Meta: add URL parameters
      `utm_source=facebook&utm_medium=paid` (or `{{site_source_name}}`) to
      every ad; Google: keep auto-tagging on; TikTok: keep `ttclid` / add
