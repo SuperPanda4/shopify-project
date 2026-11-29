@@ -571,12 +571,13 @@ decided yet. Discuss before starting the items below.
   3. ~~**Merchant page:** explain the channel rules and the "Unknown" share
      (POS, draft orders, blocked tracking, other device).~~ Done (same
      section).
-  3a. [ ] **Tagging health** (decided 2026-11-29: later, own PR). Per
-     merchant and day, how many counted orders had any UTM on their last
-     visit (e.g. `orders_with_utm`, `tagged_share` in
-     `view_channel_summary` or `view_daily_summary`), with tests in
-     `tests/test_metric_views.py` and a view redeploy on the TEST DB. Lets
-     the app warn "most orders show as Other, your ads may be missing tags".
+  3a. [ ] **Tagging health.** CODE DONE 2026-11-29: `view_channel_summary`
+     has `orders_with_utm` (orders whose last visit had any UTM tag, once
+     the visit data is ready) and `tagged_share` (that / orders, NULL with
+     no orders); test in `tests/test_metric_views.py`. Still open: redeploy
+     the view on the TEST DB (`python scripts/migrate.py`), and later the
+     app warning "most orders show as Other, your ads may be missing tags"
+     (e.g. when Other has many orders, a low share, and there is ad spend).
   4. **Check real UTM spellings with the first real store.** UTM tags are
      free text typed by merchants and their tools, so a dev store can't show
      what real stores use. Read-only, per merchant: `SELECT

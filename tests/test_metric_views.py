@@ -462,6 +462,24 @@ def test_orders_without_visit_data_count_as_unknown(cur):
     assert ch["Meta"]["orders"] == 0 and ch["Meta"]["ad_spend"] == Decimal("40.00")
 
 
+def test_tagging_health_counts_orders_with_utm_tags(cur):
+    """7 Mar: UTM tags on O7 (Meta), O11 and O12 (Other, not paid media);
+    O6 has only a gclid (no UTM), O8/O9 none, O10 not ready -> not counted.
+    Share = tagged orders / orders of that channel; blank with no orders."""
+    ch = _channels(cur, A, D_MAR07)
+    expected = {               # channel: (orders_with_utm, tagged_share)
+        "Meta":    (1, Decimal("1.0000")),
+        "Other":   (2, Decimal("0.5000")),     # 2 of 4
+        "Google":  (0, Decimal("0.0000")),
+        "Unknown": (0, Decimal("0.0000")),
+        "TikTok":  (0, None),                  # ad spend, but no orders
+    }
+    for name, (tagged, share) in expected.items():
+        assert (ch[name]["orders_with_utm"], ch[name]["tagged_share"]) == (tagged, share), name
+    # Days without visit data: nothing tagged.
+    assert all(r["orders_with_utm"] == 0 for r in _channels(cur, A, D_JAN10).values())
+
+
 @pytest.mark.parametrize("d", [D_JAN10, D_MAR05, D_MAR06, D_MAR07])
 def test_channels_add_up_to_the_daily_totals(cur, d):
     """Each order is in exactly ONE channel, so the channels must add up to
