@@ -52,6 +52,14 @@
 --   Unknown  no usable visit data: POS / draft / API orders, journey not
 --            ready yet (attribution_ready FALSE), or loaded before the visit
 --            columns existed.
+-- In practice UTM tags decide Google and TikTok too: Shopify stores
+-- landingPage WITHOUT its query string (dev store checks 2026-11-23 and
+-- 2026-11-29, orders #1001-#1012: "?gclid=test123&utm_source=google..." was
+-- stored as "https://<shop>/", UTMs kept in utmParameters, gclid lost), so
+-- last_visit_ad_click is almost always NULL and the click-id rules rarely or
+-- never match. They stay as a harmless backup in case Shopify ever keeps
+-- the query. Merchants are told to tag every ad with UTMs
+-- (docs/metrics-for-merchants.md "Tag your ads").
 -- On purpose the rules UNDER-count rather than over-claim: an ad click that
 -- can't be proven lands in Other, never in an ad channel. Unknown is a row of
 -- its own so the merchant can see how much is unattributed.

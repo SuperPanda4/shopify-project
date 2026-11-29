@@ -675,6 +675,11 @@ def customer_record(order: dict, merchant_id: int):
 # it is enough to say "this visit came from a Google / TikTok ad click".
 # fbclid is stored too, but Facebook adds it to unpaid post links as well, so
 # view_channel_summary does not treat it alone as proof of a Meta ad.
+# Backup only: Shopify strips the query string from landingPage (dev store
+# checks 2026-11-23 / 2026-11-29: "?gclid=test123&utm_source=google" was
+# stored as "https://<shop>/"), so ad_click_id() almost always returns None.
+# What actually works is the UTM tags in visit.utmParameters, which Shopify
+# keeps; merchants must tag their ads (docs/metrics-for-merchants.md).
 AD_CLICK_PARAMS = ("gclid", "gbraid", "wbraid", "ttclid", "fbclid")
 # Longest text kept per visit field (the columns are VARCHAR(255)). UTM tags
 # are free text typed by the merchant, so a long one is cut, not rejected.

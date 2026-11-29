@@ -517,7 +517,8 @@ decided yet. Discuss before starting the items below.
   order's first and last visit (Shopify `customerJourneySummary`) and
   `view_channel_summary` credits each order to Meta / Google / TikTok /
   Other / Unknown by its LAST visit (rules in that view's header).
-  1. **Check on a dev store:** place orders through links with UTM tags and
+  1. ~~**Check on a dev store:**~~ **Done 2026-11-29** (click-id question
+     answered; one real-ad check still open, see 1a). Place orders through links with UTM tags and
      with `gclid` / `fbclid` / `ttclid`, and confirm the stored values and
      the channel. Also check how soon `ready` turns true (an order is
      re-read on every sync while it was updated in the last 7 days, so a
@@ -541,17 +542,41 @@ decided yet. Discuss before starting the items below.
      click ids. `?gclid=test123&utm_source=google&utm_medium=cpc` -> UTMs
      kept, gclid gone, channel **Google** (via UTMs).
      `?utm_source=google&utm_medium=cpc&utm_campaign=brand` -> Google, campaign
-     `brand` stored. Ready ~5-10 min after the order. Not checked: what a
-     REAL ad click (referrer google.com) gives in `source` / `sourceType`.
-     Next: tell merchants to add UTMs to Google and TikTok ads too (Google
-     Ads "Final URL suffix"), and decide whether to keep the click-id rule.
-  2. **Tell merchants to tag their ads.** Meta: add URL parameters
-     `utm_source=facebook&utm_medium=paid` (or `{{site_source_name}}`) to
-     every ad; Google: keep auto-tagging on; TikTok: keep `ttclid` / add
-     UTMs. Without tags a paid Meta click lands in "Other", never in Meta:
-     the numbers are undercounted, never over-claimed.
-  3. **Merchant page:** explain the channel rules and the "Unknown" share
-     (POS, draft orders, blocked tracking, other device).
+     `brand` stored. Ready ~5-10 min after the order.
+     **Decided:** UTMs on every ad, all three platforms; the click-id rule
+     stays as a harmless backup (comments in `view_channel_summary` and
+     near `AD_CLICK_PARAMS` in `etl/extract_shopify.py`).
+  1a. [ ] **Still open: a REAL ad click.** What does a real Google / TikTok
+     ad click (referrer google.com, tiktok.com) give in `source` /
+     `sourceType`? If Shopify labels it reliably (e.g. source "Google" plus a
+     paid type), it could catch untagged ads; needs a live ad with a few
+     euros of budget.
+  2. ~~**Tell merchants to tag their ads.**~~ **Done 2026-11-29:**
+     docs/metrics-for-merchants.md "Tag your ads", one block per platform.
+     Settings checked 2026-11-29 in the official help pages:
+     - Google Ads "Final URL suffix" (Admin → Account settings → Tracking
+       template; campaign level in Campaigns → Settings), ValueTrack
+       `{campaignid}` (Google has no campaign-name ValueTrack):
+       https://support.google.com/google-ads/answer/9054021,
+       https://support.google.com/google-ads/answer/6305348
+     - TikTok "Build URL parameters" under the ad's URL, macro
+       `__CAMPAIGN_NAME__`; read from the search excerpts of
+       https://ads.tiktok.com/resources/help/article/how-to-add-url-parameters-to-your-website-url-in-tiktok-ads-manager
+       and https://ads.tiktok.com/help/article/track-offsite-web-events-with-utm-parameters
+       (the site could not be opened directly: re-check the labels once).
+     - Meta "Tracking" → "URL parameters" field, macro `{{campaign.name}}`:
+       https://www.facebook.com/business/help/1016122818401732,
+       https://www.facebook.com/business/help/2360940870872492 . Meta says it
+       may auto-add `utm_source=facebook&utm_medium=paid` for Shopify stores.
+  3. ~~**Merchant page:** explain the channel rules and the "Unknown" share
+     (POS, draft orders, blocked tracking, other device).~~ Done (same
+     section).
+  3a. [ ] **Tagging health** (decided 2026-11-29: later, own PR). Per
+     merchant and day, how many counted orders had any UTM on their last
+     visit (e.g. `orders_with_utm`, `tagged_share` in
+     `view_channel_summary` or `view_daily_summary`), with tests in
+     `tests/test_metric_views.py` and a view redeploy on the TEST DB. Lets
+     the app warn "most orders show as Other, your ads may be missing tags".
   4. **Check real UTM spellings with the first real store.** UTM tags are
      free text typed by merchants and their tools, so a dev store can't show
      what real stores use. Read-only, per merchant: `SELECT
