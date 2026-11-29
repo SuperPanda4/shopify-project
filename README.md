@@ -122,7 +122,8 @@ python -m etl.extract_tiktok --days 30
 ├── scripts/
 │   ├── migrate.py                # Migration runner: applies sql/ to a DB, records what ran
 │   ├── seed_mock_data.py         # Runs migrate.py, then seeds fake data into the test DB
-│   └── check_schema_rules.py     # CI rule guard: tenant FKs, upserts, secrets, env files
+│   ├── check_schema_rules.py     # CI rule guard: tenant FKs, upserts, secrets, env files
+│   └── compare_with_shopify.py   # Our daily numbers vs Shopify's own sales report (read-only)
 ├── sql/
 │   ├── tables.sql                # Schema: dims, facts, indexes
 │   └── repeatable/
@@ -470,6 +471,61 @@ Rule guard (tenant FKs, `ON CONFLICT` upserts, hardcoded secrets, committed env 
 ```bash
 python scripts/check_schema_rules.py
 ```
+
+### Compare our numbers with Shopify's own report
+
+Our promise is exact numbers, so after any change to the sync or a view,
+check that what we show still matches what Shopify reports for the same
+store and days.
+
+**How it fits in.** `scripts/compare_with_shopify.py` is a read-only check
+that sits after a sync: Shopify sync -> our tables -> `view_daily_summary`
+-> this script compares that view (plus `fact_orders` for gross sales and
+discounts) with Shopify's sales report. It reads Shopify's report through
+ShopifyQL (`read_reports` permission) and writes nothing anywhere. It runs on
+the **test** database only (`TEST_DATABASE_URL`, `MERCHANT_ID`, and the
+Shopify settings from `.env`).
+
+**Run it** (after `python -m etl.extract_shopify`):
+
+```bash
+python scripts/compare_with_shopify.py                                  # last 7 days
+python scripts/compare_with_shopify.py --since 2026-11-01 --until 2026-11-30
+```
+
+Each number per day gets a verdict:
+
+| Verdict | Meaning |
+|---|---|
+| `OK` | Same value on both sides |
+| `EXPLAINED (unpaid)` | Differs only by unpaid orders: Shopify counts a sale when the order is placed, we count it once it took money |
+| `DIFF` | Anything else: investigate. Shopify's reports can lag (minutes to hours) after refunds, so first run it again later |
+
+Exit code 0 = everything `OK` or `EXPLAINED`, 1 = at least one `DIFF`.
+
+**Compare by hand** (to double-check the script itself):
+
+1. Shopify admin -> **Analytics** -> **Reports** -> open **Sales over time**.
+2. Set the date range (e.g. 1-30 Nov) and group **by day**.
+3. Read the columns **Orders, Gross sales, Discounts, Returns, Net sales**.
+4. Run `SELECT report_date, total_orders, net_sales, total_refunds FROM
+   view_daily_summary WHERE merchant_id = <id> ORDER BY report_date;` on the
+   test database (Neon SQL editor) and compare day by day. Remember the two
+   differences that are expected: unpaid orders (Shopify counts them) and
+   test orders (neither side counts them).
+
+**Could an agent do the comparison?** Yes, in two steps:
+
+- **Nightly job (recommended first):** a scheduled GitHub Actions workflow
+  runs the sync and then this script on the test store. Exit code 1 fails the
+  job, and GitHub emails us. Simple, free, deterministic: the script decides,
+  no AI involved.
+- **Investigating agent (later):** when the job fails, a scheduled Claude
+  agent could read the script's output, look at the orders and refunds of the
+  day that differs, and write a short explanation ("refund of order #1017 not
+  yet in Shopify's report"). Useful once real stores are connected; it needs
+  read-only access to the test database and the store, and costs AI usage per
+  run.
 
 ---
 

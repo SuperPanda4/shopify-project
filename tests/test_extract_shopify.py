@@ -222,6 +222,37 @@ def _run_sync(orders, timezone=TEST_TIMEZONE, table="fact_orders", **fake_kwargs
     return _run(_FakeShopify([orders], **fake_kwargs), timezone=timezone)[table]
 
 
+# --- Test orders ---------------------------------------------------------------
+# Orders paid with a test card (Shopify's "test": true) are not real sales and
+# Shopify's own reports leave them out, so the sync writes nothing for them.
+
+def test_test_order_writes_no_order_refund_or_customer(capsys):
+    test_order = _order(90, test=True, customer=_customer(590, "2026-10-01T09:00:00Z"),
+                        refunds=[_refund(9090, "2026-11-02T10:00:00Z")])
+    real_order = _order(91, test=False, customer=_customer(591, "2026-10-01T09:00:00Z"))
+    captured = _run(_FakeShopify([[test_order, real_order]]))
+    assert [r[0] for r in captured["fact_orders"]] == [91]
+    assert [r[0] for r in captured["dim_customers"]] == [591]
+    assert captured["fact_refunds"] == []
+    assert "1 test order(s) skipped" in capsys.readouterr().out
+
+
+def test_page_with_only_test_orders_writes_nothing():
+    captured = _run(_FakeShopify([[_order(92, test=True), _order(93, test=True)]]))
+    assert captured["fact_orders"] == [] and captured["_order"] == []
+
+
+def test_orders_without_test_flag_still_load():
+    """Older payloads (and our fakes) may not carry the field: load them."""
+    captured = _run(_FakeShopify([[_order(94)]]))
+    assert [r[0] for r in captured["fact_orders"]] == [94]
+
+
+def test_orders_query_asks_for_the_test_flag():
+    lines = [line.strip() for line in shopify.ORDERS_QUERY.splitlines()]
+    assert "test" in lines
+
+
 # --- Customers ---------------------------------------------------------------
 @pytest.mark.parametrize(
     "order, expected_customer_id",
