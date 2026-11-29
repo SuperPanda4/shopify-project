@@ -93,12 +93,13 @@ class _NoCommitConnection:
 
 
 def _sync(conn, pages, **fake_kwargs):
-    """Run the REAL extract_and_load_orders: only Shopify (requests.post) and
-    the tenant id are faked; the SQL runs on `conn`."""
+    """Run the REAL extract_and_load_orders: only Shopify (requests.post), the
+    tenant id and the access token are faked; the SQL runs on `conn`."""
     fake = _FakeShopify(pages, **fake_kwargs)
     with mock.patch.object(shopify.requests, "post", side_effect=fake), \
          mock.patch.object(shopify, "get_db_connection", return_value=_NoCommitConnection(conn)), \
-         mock.patch.object(shopify, "get_merchant_id", return_value=M):
+         mock.patch.object(shopify, "get_merchant_id", return_value=M), \
+         mock.patch.object(shopify, "STATIC_ACCESS_TOKEN", "test-token"):
         shopify.extract_and_load_orders(days_back=7)
 
 

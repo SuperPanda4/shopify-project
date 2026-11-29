@@ -392,7 +392,9 @@ Set these in your `.env` file.
 | Variable | Required | Description |
 |---|---|---|
 | `SHOPIFY_STORE_DOMAIN` | ✅ | e.g. `my-store.myshopify.com` |
-| `SHOPIFY_ADMIN_ACCESS_TOKEN` | ✅ | Admin API access token |
+| `SHOPIFY_CLIENT_ID` | ✅* | Client ID of the app in the Dev Dashboard. With the secret below, the sync fetches a 24-hour access token itself (client credentials grant; works for stores in the app's own organization, e.g. a dev store) |
+| `SHOPIFY_CLIENT_SECRET` | ✅* | Client secret of that app. Never commit or print it |
+| `SHOPIFY_ADMIN_ACCESS_TOKEN` | | Optional fixed token (older custom apps). When set and not empty it is used instead of the client ID / secret (*then those two are not needed) |
 | `SHOPIFY_API_VERSION` | | Default `2026-10` (latest stable as of Nov 2026; Shopify supports each version ~12 months) |
 
 ### Meta Ads

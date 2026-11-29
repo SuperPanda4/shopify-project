@@ -79,6 +79,15 @@ TEST_TIMEZONE = "America/New_York"
 TEST_MERCHANT_ID = 42
 
 
+@pytest.fixture(autouse=True)
+def _fixed_test_token():
+    """Every sync test uses a fixed token, so no token request is made and
+    _FakeShopify only sees GraphQL queries. The token tests below switch to
+    the client-credentials path themselves."""
+    with mock.patch.object(shopify, "STATIC_ACCESS_TOKEN", "test-token"):
+        yield
+
+
 # --- Fake GraphQL payloads ---------------------------------------------------
 def _money(amount):
     """A GraphQL MoneyBag: {"shopMoney": {"amount": "25.00"}}."""
@@ -147,8 +156,14 @@ class _FakeShopify:
     all_refunds:      {order gid: [refund, ...]} for OrderRefunds
     """
 
-    def __init__(self, pages, refund_lines=None, more_line_items=None, all_refunds=None):
+    def __init__(self, pages, refund_lines=None, more_line_items=None, all_refunds=None,
+                 shop=None):
         self.pages = pages
+        # Answer to StoreSettings (check_store_settings). The default matches
+        # the merchant row of tests/test_extract_shopify_db.py.
+        self.shop = shop if shop is not None else {
+            "myshopifyDomain": "sync-db-test.myshopify.com",
+            "currencyCode": "EUR", "ianaTimezone": "Europe/Athens"}
         self.refund_lines = refund_lines or {}
         self.more_line_items = more_line_items or {}
         self.all_refunds = all_refunds or {}
@@ -157,6 +172,8 @@ class _FakeShopify:
 
     def __call__(self, url, headers=None, json=None, timeout=None):
         query, variables = json["query"], json["variables"]
+        if "StoreSettings" in query:
+            return _ok({"data": {"shop": self.shop}})
         if "OrderRefunds" in query:
             self.refund_list_requests.append(variables["id"])
             return _ok({"data": {"order": {"refunds": self.all_refunds[variables["id"]]}}})
@@ -194,7 +211,7 @@ def _run(fake, timezone=TEST_TIMEZONE, conn=None, execute_side_effect=None):
     with mock.patch.object(shopify.requests, "post", side_effect=fake), \
          mock.patch.object(shopify, "get_db_connection", return_value=conn or mock.MagicMock()), \
          mock.patch.object(shopify, "get_merchant_id", return_value=TEST_MERCHANT_ID), \
-         mock.patch.object(shopify, "get_merchant_timezone", return_value=timezone), \
+         mock.patch.object(shopify, "check_store_settings", return_value=timezone), \
          mock.patch.object(shopify, "execute_values", side_effect=execute_side_effect or _capture):
         shopify.extract_and_load_orders(days_back=1)
     return captured
@@ -435,6 +452,19 @@ def test_order_upsert_overwrites_changeable_columns_only():
     assert "order_date" not in update_part
 
 
+def test_refund_upsert_keeps_the_refund_day_once_loaded():
+    """Like order_date: a refund's day never moves (closed months stay
+    closed, e.g. after a store time zone change). Amount and note refresh."""
+    order = _order(82, refunds=[_refund(9082, "2026-11-03T10:00:00Z")])
+    queries = _run(_FakeShopify([[order]], refund_lines={
+        "gid://shopify/Refund/9082": ["5.00"]}))["_queries"]
+    refund_query = next(q for q in queries if "INSERT INTO fact_refunds" in q)
+    update_part = refund_query.split("DO UPDATE SET")[1]
+    assert "refund_amount = EXCLUDED.refund_amount" in update_part
+    assert "refund_date" not in update_part
+    assert "refund_timestamp" not in update_part
+
+
 def test_empty_customer_on_our_order_is_never_filled_back_in():
     """customer_id is refreshed from Shopify EXCEPT when our row has none.
 
@@ -657,6 +687,125 @@ def test_success_commits_and_closes_without_rollback(capsys):
     assert "1 page(s), 2 orders" in capsys.readouterr().out
 
 
+# --- Store settings check (currency and time zone) ---------------------------
+# check_store_settings compares our dim_merchants copy with Shopify's shop
+# settings at the start of every run. A fake cursor returns our copy.
+
+class _SettingsCursor:
+    """Cursor stand-in: SELECT returns `stored`; UPDATEs are recorded."""
+
+    def __init__(self, stored):
+        self.stored = stored
+        self.updates = []
+        self._last = None
+
+    def execute(self, sql, params=None):
+        self._last = sql
+        if sql.lstrip().startswith("UPDATE"):
+            self.updates.append(params)
+
+    def fetchone(self):
+        return self.stored
+
+
+SETTINGS_DOMAIN = "dev.myshopify.com"
+
+
+def _check_settings(stored, shop):
+    """Run check_store_settings with our copy `stored` (currency, timezone) and
+    Shopify answering `shop`. Both sides get SETTINGS_DOMAIN unless `shop`
+    names its own myshopifyDomain."""
+    cur = _SettingsCursor((SETTINGS_DOMAIN, *stored))
+    shop = dict(shop)
+    shop.setdefault("myshopifyDomain", SETTINGS_DOMAIN)
+    fake = _FakeShopify([], shop=shop)
+    with mock.patch.object(shopify.requests, "post", side_effect=fake):
+        tz = shopify.check_store_settings(cur, TEST_MERCHANT_ID)
+    return tz, cur.updates
+
+
+def test_settings_unchanged_returns_timezone_and_updates_nothing():
+    tz, updates = _check_settings(("EUR", "Europe/Athens"),
+                                  {"currencyCode": "EUR", "ianaTimezone": "Europe/Athens"})
+    assert tz == "Europe/Athens"
+    assert updates == []
+
+
+def test_settings_timezone_change_is_followed_and_saved(capsys):
+    """The merchant moved the store to Berlin time: use it and update our copy."""
+    tz, updates = _check_settings(("EUR", "Europe/Athens"),
+                                  {"currencyCode": "EUR", "ianaTimezone": "Europe/Berlin"})
+    assert tz == "Europe/Berlin"
+    assert updates == [("Europe/Berlin", TEST_MERCHANT_ID)]
+    assert "time zone changed" in capsys.readouterr().out
+
+
+def test_settings_currency_change_stops_the_sync():
+    """EUR store switched to USD: loading would mix USD orders with EUR ones."""
+    with pytest.raises(RuntimeError, match="currency changed from EUR to USD"):
+        _check_settings(("EUR", "Europe/Athens"),
+                        {"currencyCode": "USD", "ianaTimezone": "Europe/Athens"})
+
+
+@pytest.mark.parametrize("shop", [{}, {"currencyCode": "EUR"}, {"ianaTimezone": "Europe/Athens"}])
+def test_settings_missing_values_stop_the_sync(shop):
+    with pytest.raises(RuntimeError, match="no currency or time zone"):
+        _check_settings(("EUR", "Europe/Athens"), shop)
+
+
+def test_settings_unknown_merchant_stops_the_sync():
+    fake = _FakeShopify([])
+    with mock.patch.object(shopify.requests, "post", side_effect=fake), \
+         pytest.raises(ValueError, match="not found in dim_merchants"):
+        shopify.check_store_settings(_SettingsCursor(None), TEST_MERCHANT_ID)
+
+
+def test_settings_asks_shopify_before_opening_a_db_transaction():
+    """The SELECT starts a transaction; it must not stay open while we wait
+    for Shopify. So the Shopify question comes first."""
+    steps = []
+    cur = _SettingsCursor(("sync-db-test.myshopify.com", "EUR", "Europe/Athens"))
+    real_execute = cur.execute
+    cur.execute = lambda sql, params=None: (steps.append("db"), real_execute(sql, params))
+    fake = _FakeShopify([])
+
+    def post(*args, **kwargs):
+        steps.append("shopify")
+        return fake(*args, **kwargs)
+
+    with mock.patch.object(shopify.requests, "post", side_effect=post):
+        shopify.check_store_settings(cur, TEST_MERCHANT_ID)
+    assert steps == ["shopify", "db"]
+
+
+@pytest.mark.parametrize("shop_domain", ["other-store.myshopify.com", None])
+def test_settings_other_store_stops_before_anything_is_written(shop_domain):
+    """SHOPIFY_STORE_DOMAIN points at another store than MERCHANT_ID's: stop,
+    even though currency matches and only the time zone differs (which would
+    otherwise be written to this merchant's row)."""
+    shop = {"myshopifyDomain": shop_domain, "currencyCode": "EUR",
+            "ianaTimezone": "Europe/Berlin"}
+    cur = _SettingsCursor((SETTINGS_DOMAIN, "EUR", "Europe/Athens"))
+    with mock.patch.object(shopify.requests, "post", side_effect=_FakeShopify([], shop=shop)):
+        with pytest.raises(RuntimeError, match="SHOPIFY_STORE_DOMAIN"):
+            shopify.check_store_settings(cur, TEST_MERCHANT_ID)
+    assert cur.updates == []
+
+
+def test_settings_domain_is_compared_ignoring_case():
+    tz, _ = _check_settings(("EUR", "Europe/Athens"),
+                            {"myshopifyDomain": SETTINGS_DOMAIN.upper(),
+                             "currencyCode": "EUR", "ianaTimezone": "Europe/Athens"})
+    assert tz == "Europe/Athens"
+
+
+def test_settings_unknown_timezone_is_not_saved():
+    """A zone name Python cannot load stops the run BEFORE it is written."""
+    with pytest.raises(RuntimeError, match="unknown to Python"):
+        _check_settings(("EUR", "Europe/Athens"),
+                        {"currencyCode": "EUR", "ianaTimezone": "Mars/Olympus_Mons"})
+
+
 # --- Where the buyer came from (customerJourneySummary) -----------------------
 
 @pytest.mark.parametrize("url, expected", [
@@ -740,3 +889,168 @@ def test_orders_query_asks_for_the_journey():
     assert "customerJourneySummary" in shopify.ORDERS_QUERY
     for field in ("ready", "firstVisit", "lastVisit", "landingPage", "utmParameters"):
         assert field in shopify.ORDERS_QUERY
+
+
+# --- Access token (client credentials) ----------------------------------------
+
+def _token_answer(token="tok-1", scope="read_orders,read_customers,read_reports",
+                  expires_in=86399, status=200):
+    response = mock.Mock(status_code=status)
+    response.json.return_value = {"access_token": token, "scope": scope, "expires_in": expires_in}
+    return response
+
+
+@pytest.fixture
+def client_credentials():
+    """Client-credentials mode: no fixed token, an id + secret, empty cache."""
+    with mock.patch.object(shopify, "STATIC_ACCESS_TOKEN", None), \
+         mock.patch.object(shopify, "CLIENT_ID", "id-123"), \
+         mock.patch.object(shopify, "CLIENT_SECRET", "secret-xyz"), \
+         mock.patch.object(shopify, "SHOPIFY_DOMAIN", "dev.myshopify.com"), \
+         mock.patch.object(shopify, "TOKEN_URL", "https://dev.myshopify.com/admin/oauth/access_token"), \
+         mock.patch.dict(shopify._token_cache, {"token": None, "renew_at": 0.0}):
+        yield
+
+
+def test_fixed_token_is_used_without_a_token_request():
+    with mock.patch.object(shopify.requests, "post") as post:
+        assert shopify.access_token() == "test-token"
+    post.assert_not_called()
+
+
+def test_token_request_sends_the_credentials_as_a_form(client_credentials):
+    with mock.patch.object(shopify.requests, "post", return_value=_token_answer()) as post:
+        assert shopify.access_token() == "tok-1"
+    url = post.call_args.args[0]
+    form = post.call_args.kwargs["data"]
+    assert url == "https://dev.myshopify.com/admin/oauth/access_token"
+    assert form == {"grant_type": "client_credentials",
+                    "client_id": "id-123", "client_secret": "secret-xyz"}
+    assert "scope" not in form          # Shopify ignores it; we never send it
+
+
+def test_token_is_cached_until_shortly_before_it_expires(client_credentials):
+    """Fetched at t=0, valid 86399 s: reused at t=1 h, renewed 10 min early."""
+    answers = [_token_answer("tok-1"), _token_answer("tok-2")]
+    with mock.patch.object(shopify.requests, "post", side_effect=answers) as post, \
+         mock.patch.object(shopify.time, "monotonic") as clock:
+        clock.return_value = 0.0
+        assert shopify.access_token() == "tok-1"
+        clock.return_value = 3600.0
+        assert shopify.access_token() == "tok-1"          # cached, no new request
+        assert post.call_count == 1
+        clock.return_value = 86399 - shopify.TOKEN_REFRESH_MARGIN_SECONDS + 1
+        assert shopify.access_token() == "tok-2"          # renewed before expiry
+        assert post.call_count == 2
+
+
+def test_failed_token_request_names_the_cause_not_the_secret(client_credentials):
+    with mock.patch.object(shopify.requests, "post", return_value=_token_answer(status=401)):
+        with pytest.raises(RuntimeError) as err:
+            shopify.access_token()
+    assert "HTTP 401" in str(err.value)
+    assert "secret-xyz" not in str(err.value) and "id-123" not in str(err.value)
+
+
+def test_token_request_retries_a_temporary_error(client_credentials):
+    """One 503 from Shopify, then the token: the sync goes on after a short wait."""
+    answers = [_token_answer(status=503), _token_answer("tok-ok")]
+    with mock.patch.object(shopify.requests, "post", side_effect=answers) as post, \
+         mock.patch.object(shopify.time, "sleep") as sleep:
+        assert shopify.access_token() == "tok-ok"
+    assert post.call_count == 2
+    sleep.assert_called_once()
+
+
+def test_token_request_does_not_retry_wrong_credentials(client_credentials):
+    """401 = wrong id/secret: trying again cannot help, so stop at once."""
+    with mock.patch.object(shopify.requests, "post",
+                           return_value=_token_answer(status=401)) as post, \
+         mock.patch.object(shopify.time, "sleep") as sleep:
+        with pytest.raises(RuntimeError, match="HTTP 401"):
+            shopify.access_token()
+    assert post.call_count == 1
+    sleep.assert_not_called()
+
+
+def test_token_request_gives_up_after_max_attempts(client_credentials):
+    """Shopify answers 503 every time: stop after MAX_ATTEMPTS with the status."""
+    with mock.patch.object(shopify.requests, "post",
+                           return_value=_token_answer(status=503)) as post, \
+         mock.patch.object(shopify.time, "sleep"):
+        with pytest.raises(RuntimeError, match="HTTP 503") as err:
+            shopify.access_token()
+    assert post.call_count == shopify.MAX_ATTEMPTS
+    assert "dev.myshopify.com" in str(err.value)          # names the store
+
+
+def test_token_request_retries_a_network_error(client_credentials):
+    answers = [shopify.requests.ConnectionError("down"), _token_answer("tok-ok")]
+    with mock.patch.object(shopify.requests, "post", side_effect=answers), \
+         mock.patch.object(shopify.time, "sleep"):
+        assert shopify.access_token() == "tok-ok"
+
+
+def test_token_network_failure_is_retried_once_not_five_times_five(client_credentials):
+    """Network down: access_token() tries MAX_ATTEMPTS times and gives up.
+    graphql_request must not retry that again (5 x 5 = 25 token requests)."""
+    with mock.patch.object(shopify.requests, "post",
+                           side_effect=shopify.requests.ConnectionError("down")) as post, \
+         mock.patch.object(shopify.time, "sleep"):
+        with pytest.raises(shopify.requests.ConnectionError):
+            shopify.graphql_request("query { shop { id } }", {}, TEST_MERCHANT_ID)
+    assert post.call_count == shopify.MAX_ATTEMPTS
+
+
+@pytest.mark.parametrize("answer", [
+    {"scope": "read_orders,read_customers", "expires_in": 86399},            # no token
+    {"access_token": "tok", "scope": "read_orders,read_customers"},           # no lifetime
+    {"access_token": "tok", "scope": "read_orders,read_customers", "expires_in": 0},
+])
+def test_unusable_token_answer_fails_clearly(client_credentials, answer):
+    response = mock.Mock(status_code=200)
+    response.json.return_value = answer
+    with mock.patch.object(shopify.requests, "post", return_value=response):
+        with pytest.raises(RuntimeError, match="dev.myshopify.com") as err:
+            shopify.access_token()
+    assert "tok" not in str(err.value).replace("token", "")   # the token is never shown
+
+
+def test_token_answer_that_is_not_json_fails_clearly(client_credentials):
+    response = mock.Mock(status_code=200)
+    response.json.side_effect = ValueError("not json")
+    with mock.patch.object(shopify.requests, "post", return_value=response):
+        with pytest.raises(RuntimeError, match="not usable"):
+            shopify.access_token()
+
+
+def test_missing_credentials_fail_with_a_clear_message(client_credentials):
+    with mock.patch.object(shopify, "CLIENT_SECRET", None), \
+         mock.patch.object(shopify.requests, "post") as post:
+        with pytest.raises(ValueError, match="SHOPIFY_CLIENT_SECRET"):
+            shopify.access_token()
+    post.assert_not_called()
+
+
+def test_missing_scope_is_warned_about(client_credentials, capsys):
+    with mock.patch.object(shopify.requests, "post",
+                           return_value=_token_answer(scope="read_orders")):
+        shopify.access_token()
+    out = capsys.readouterr().out
+    assert "WARNING" in out and "read_customers" in out
+    assert "tok-1" not in out                             # the token is never printed
+
+
+def test_graphql_request_sends_the_fetched_token(client_credentials):
+    calls = []
+
+    def fake_post(url, headers=None, json=None, data=None, timeout=None):
+        calls.append((url, headers))
+        if url.endswith("/oauth/access_token"):
+            return _token_answer("tok-9")
+        return _ok({"data": {"shop": {"name": "x"}}})
+
+    with mock.patch.object(shopify.requests, "post", side_effect=fake_post):
+        shopify.graphql_request("query { shop { name } }", {}, TEST_MERCHANT_ID)
+    graphql_headers = [h for (u, h) in calls if u.endswith("graphql.json")][0]
+    assert graphql_headers["X-Shopify-Access-Token"] == "tok-9"

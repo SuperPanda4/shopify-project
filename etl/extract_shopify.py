@@ -20,21 +20,129 @@ from decimal import ROUND_HALF_UP, Decimal
 from psycopg2.extras import execute_values
 from datetime import date, datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlsplit
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 # Shared helpers: DB connection from DATABASE_URL, tenant id from MERCHANT_ID.
 from etl.db import get_db_connection, get_merchant_id
 
 SHOPIFY_DOMAIN = os.getenv("SHOPIFY_STORE_DOMAIN")
-ACCESS_TOKEN = os.getenv("SHOPIFY_ADMIN_ACCESS_TOKEN")
 # Shopify supports each version ~12 months; update it every few months.
 API_VERSION = os.getenv("SHOPIFY_API_VERSION", "2026-10")
 GRAPHQL_URL = f"https://{SHOPIFY_DOMAIN}/admin/api/{API_VERSION}/graphql.json"
 
-HEADERS = {
-    "X-Shopify-Access-Token": ACCESS_TOKEN,
-    "Content-Type": "application/json"
-}
+
+# --- Access token -------------------------------------------------------------
+# Every request carries an access token (X-Shopify-Access-Token). Two ways to
+# get one, picked by what is set in the environment:
+#   1. SHOPIFY_CLIENT_ID + SHOPIFY_CLIENT_SECRET (the Dev Dashboard app's
+#      credentials): the "client credentials" grant. We POST them to the
+#      store and get a token valid for 24 hours (expires_in 86399). It works
+#      for apps used only by stores in the app's own organization, e.g. our
+#      dev store. No refresh token: asking again gives a new one.
+#      https://shopify.dev/docs/apps/build/dev-dashboard/get-api-access-tokens
+#   2. SHOPIFY_ADMIN_ACCESS_TOKEN: a fixed token (older custom apps). Used
+#      instead of 1 when it is set and not empty.
+# Neither the secret nor any token is ever printed or logged.
+# Public apps installed by other merchants get their token through the
+# install flow instead (docs/todo.md "Launch: app install, store tokens").
+STATIC_ACCESS_TOKEN = os.getenv("SHOPIFY_ADMIN_ACCESS_TOKEN") or None
+CLIENT_ID = os.getenv("SHOPIFY_CLIENT_ID")
+CLIENT_SECRET = os.getenv("SHOPIFY_CLIENT_SECRET")
+TOKEN_URL = f"https://{SHOPIFY_DOMAIN}/admin/oauth/access_token"
+# Ask for a new token this long BEFORE the old one expires, so a token never
+# runs out in the middle of a sync (a page takes seconds, a run minutes).
+TOKEN_REFRESH_MARGIN_SECONDS = 600
+# What the sync needs. The token carries whatever the store GRANTED to the
+# app (Shopify ignores a "scope" sent in the request), so we check the
+# granted list in the answer and warn early instead of failing on page 1.
+REQUIRED_SCOPES = ("read_orders", "read_customers")
+# The cached token: {"token": str or None, "renew_at": time.monotonic() value}.
+_token_cache = {"token": None, "renew_at": 0.0}
+
+
+def access_token() -> str:
+    """The token for the next request: the fixed one if set, otherwise a
+    cached client-credentials token, fetched again shortly before it expires.
+
+    Example: fetched at 09:00 with expires_in 86399 -> reused until about
+    08:50 the next day (24 h minus TOKEN_REFRESH_MARGIN_SECONDS), then a new
+    one is fetched."""
+    if STATIC_ACCESS_TOKEN:
+        return STATIC_ACCESS_TOKEN
+    if _token_cache["token"] and time.monotonic() < _token_cache["renew_at"]:
+        return _token_cache["token"]
+    if not (SHOPIFY_DOMAIN and CLIENT_ID and CLIENT_SECRET):
+        raise ValueError(
+            "Set SHOPIFY_STORE_DOMAIN, SHOPIFY_CLIENT_ID and SHOPIFY_CLIENT_SECRET "
+            "(or SHOPIFY_ADMIN_ACCESS_TOKEN) in .env; see README 'Environment Variables'."
+        )
+    # Form-encoded, as Shopify's docs show. No "scope" field on purpose.
+    form = {
+        "grant_type": "client_credentials",
+        "client_id": CLIENT_ID,
+        "client_secret": CLIENT_SECRET,
+    }
+    # Same retry rule as graphql_request: a temporary problem (429 / 5xx /
+    # network error / timeout) is retried with the same waits, up to
+    # MAX_ATTEMPTS tries. Without this, one 503 at the start of a run or at
+    # the daily renewal would stop the whole sync. Other answers (400/401
+    # wrong id/secret, 404 wrong domain) are not retried: trying again
+    # cannot fix them.
+    for attempt in range(MAX_ATTEMPTS):
+        last_attempt = attempt == MAX_ATTEMPTS - 1
+        try:
+            response = requests.post(TOKEN_URL, data=form, timeout=60)
+        except (requests.ConnectionError, requests.Timeout) as exc:
+            if last_attempt:
+                raise
+            problem, wait = type(exc).__name__, _retry_wait(attempt)
+        else:
+            if response.status_code in RETRY_HTTP_STATUSES and not last_attempt:
+                problem, wait = f"HTTP {response.status_code}", _retry_wait(attempt, response)
+            else:
+                break
+        print(f"[shopify] token request to {SHOPIFY_DOMAIN}: {problem}, retrying in "
+              f"{wait:.1f}s (attempt {attempt + 2}/{MAX_ATTEMPTS})")
+        time.sleep(wait)
+    if response.status_code != 200:
+        # Status only: the body is not needed to act, and nothing secret is
+        # echoed. 400/401 usually = wrong id/secret, or the app is not
+        # installed on this store; 404 = wrong SHOPIFY_STORE_DOMAIN.
+        raise RuntimeError(
+            f"[shopify] token request to {SHOPIFY_DOMAIN} failed: HTTP {response.status_code}. "
+            "Check SHOPIFY_CLIENT_ID / SHOPIFY_CLIENT_SECRET, SHOPIFY_STORE_DOMAIN, and that "
+            "the app is installed on this store."
+        )
+    # A 200 answer we cannot use gets a clear error naming the store (never
+    # the body, which would contain the token).
+    try:
+        body = response.json()
+        token = body["access_token"]
+    except (ValueError, KeyError, TypeError):
+        raise RuntimeError(f"[shopify] token answer from {SHOPIFY_DOMAIN} is not usable "
+                           "(not JSON, or no access_token).") from None
+    # Without a real lifetime the cache would expire at once and a new token
+    # would be fetched before EVERY request. Stop instead of doing that silently.
+    try:
+        expires_in = float(body.get("expires_in") or 0)
+    except (TypeError, ValueError):
+        expires_in = 0.0
+    if expires_in <= TOKEN_REFRESH_MARGIN_SECONDS:
+        raise RuntimeError(f"[shopify] token answer from {SHOPIFY_DOMAIN} has no usable "
+                           f"expires_in (got {body.get('expires_in')!r}).")
+    granted = {s.strip() for s in (body.get("scope") or "").split(",") if s.strip()}
+    missing = [s for s in REQUIRED_SCOPES if s not in granted]
+    if missing:
+        print(f"[shopify] WARNING the store granted this app {sorted(granted)}; missing "
+              f"{missing}. Add them to the app version and approve them on the store.")
+    _token_cache["token"] = token
+    _token_cache["renew_at"] = time.monotonic() + expires_in - TOKEN_REFRESH_MARGIN_SECONDS
+    return _token_cache["token"]
+
+
+def _headers() -> dict:
+    """Request headers with the current access token."""
+    return {"X-Shopify-Access-Token": access_token(), "Content-Type": "application/json"}
 
 
 CENT = Decimal("0.01")
@@ -299,7 +407,7 @@ def graphql_request(query: str, variables: dict, merchant_id: int) -> dict:
          so checking the status alone would miss them.
     After the last attempt the error is raised, the current page is rolled
     back by the caller, and pages committed before it stay loaded.
-    The access token travels in HEADERS and is never printed.
+    The access token travels in the headers (_headers) and is never printed.
     """
     # Slow down BEFORE the bucket runs dry, instead of waiting for Shopify
     # to refuse this request with THROTTLED.
@@ -312,8 +420,12 @@ def graphql_request(query: str, variables: dict, merchant_id: int) -> dict:
     for attempt in range(MAX_ATTEMPTS):
         last_attempt = attempt == MAX_ATTEMPTS - 1
         response = None
+        # Get the token OUTSIDE the try: access_token() already retries its own
+        # temporary errors. Inside the try, its final network error would be
+        # caught here and retried again (5 x 5 = 25 token requests).
+        headers = _headers()
         try:
-            response = requests.post(GRAPHQL_URL, headers=HEADERS,
+            response = requests.post(GRAPHQL_URL, headers=headers,
                                      json={"query": query, "variables": variables}, timeout=60)
         except (requests.ConnectionError, requests.Timeout) as exc:
             if last_attempt:
@@ -348,19 +460,104 @@ def graphql_request(query: str, variables: dict, merchant_id: int) -> dict:
     raise AssertionError("unreachable")  # every path above returns or raises
 
 
-def get_merchant_timezone(cur, merchant_id: int) -> str:
-    """The merchant's IANA timezone from dim_merchants (e.g. 'America/New_York').
+# --- Store settings check -----------------------------------------------------
+# dim_merchants keeps a copy of two store settings that label our numbers:
+# the currency (what every amount is in) and the time zone (which day an
+# order belongs to). A merchant can change both in Shopify (Settings ->
+# General -> Store defaults), and our copy would silently go stale. So every
+# run asks Shopify first (~1 query point) and compares:
+#   - other store       -> STOP. SHOPIFY_STORE_DOMAIN (which store we read)
+#                          and MERCHANT_ID (which label our rows get) are two
+#                          separate settings. If they don't belong together
+#                          (e.g. a copied .env), we would load store A's
+#                          orders as merchant B's and overwrite B's time
+#                          zone. The store's address must equal
+#                          dim_merchants.myshopify_domain before anything is
+#                          written.
+#   - currency changed  -> STOP. Old rows are in the old currency, new rows
+#                          would be in the new one, and nothing tells them
+#                          apart; adding them up would be wrong. A person
+#                          must decide what to do (docs/todo.md).
+#   - time zone changed -> follow Shopify: update dim_merchants and warn.
+#                          New orders and refunds get dates in the new
+#                          zone. Orders and refunds already loaded keep
+#                          their dates (order_date and refund_date are fixed
+#                          once loaded), so days around the switch may be
+#                          cut differently; the warning says so.
+STORE_SETTINGS_QUERY = """
+query StoreSettings {
+  shop { myshopifyDomain currencyCode ianaTimezone }
+}
+"""
 
-    Business dates (order_date, refund_date) are the merchant's LOCAL dates,
-    so they are derived from this timezone, never from whatever offset an API
-    happens to send. Raises if the merchant is missing: loading orders for an
-    unknown tenant would fail on the foreign key anyway.
+
+def compare_store_settings(merchant_id: int, stored_domain: str, stored_currency: str,
+                           stored_timezone: str, shop: dict) -> str:
+    """Decide what to do when our copy and Shopify's settings differ.
+
+    Returns the time zone to use for this run (Shopify's). Raises
+    RuntimeError if the store is not this merchant's, the currency differs,
+    or Shopify sent no value.
+    Example: stored ('a.myshopify.com', 'EUR', 'Europe/Athens'), Shopify
+    ('a.myshopify.com', 'EUR', 'Europe/Berlin') -> returns 'Europe/Berlin';
+    Shopify ('b.myshopify.com', ...) or (..., 'USD', ...) -> raises.
     """
-    cur.execute("SELECT timezone FROM dim_merchants WHERE merchant_id = %s", (merchant_id,))
+    # Checked FIRST: if this is another merchant's store, nothing else about
+    # the answer may be used. Shopify domains are lowercase; compare that way.
+    shop_domain = (shop.get("myshopifyDomain") or "").lower()
+    if shop_domain != (stored_domain or "").lower():
+        raise RuntimeError(
+            f"Merchant {merchant_id}: SHOPIFY_STORE_DOMAIN points at store "
+            f"{shop_domain or '(none)'}, but dim_merchants says this merchant is "
+            f"{stored_domain}. Not loading: check SHOPIFY_STORE_DOMAIN and MERCHANT_ID.")
+    shop_currency = shop.get("currencyCode")
+    shop_timezone = shop.get("ianaTimezone")
+    if not shop_currency or not shop_timezone:
+        raise RuntimeError(f"Merchant {merchant_id}: Shopify sent no currency or time zone; "
+                           "not loading (amounts or dates could be mislabelled).")
+    if shop_currency != stored_currency:
+        raise RuntimeError(
+            f"Merchant {merchant_id}: store currency changed from {stored_currency} to "
+            f"{shop_currency} in Shopify. Not loading, because new orders would be mixed "
+            f"with {stored_currency} orders. Decide how to handle it first (docs/todo.md).")
+    # Check that Python knows the zone BEFORE it is saved to dim_merchants;
+    # otherwise the bad name would be stored and fail later in local_date.
+    try:
+        ZoneInfo(shop_timezone)
+    except (ZoneInfoNotFoundError, ValueError):
+        raise RuntimeError(f"Merchant {merchant_id}: Shopify's time zone {shop_timezone!r} "
+                           "is unknown to Python; not loading.") from None
+    return shop_timezone
+
+
+def check_store_settings(cur, merchant_id: int) -> str:
+    """Compare dim_merchants with Shopify's current settings; return the time zone.
+
+    Asks Shopify (STORE_SETTINGS_QUERY) FIRST, then reads our copy (domain,
+    currency, timezone) and applies compare_store_settings. That order matters: the
+    SELECT opens a database transaction, and it must not stay open while we
+    wait for Shopify (token fetch, retries), which can take a minute; the
+    caller commits right after this returns. If only the time zone changed,
+    it is updated in dim_merchants (the caller commits) and a warning is
+    printed.
+    """
+    shop = graphql_request(STORE_SETTINGS_QUERY, {}, merchant_id).get("shop") or {}
+    cur.execute("SELECT myshopify_domain, currency, timezone FROM dim_merchants"
+                " WHERE merchant_id = %s", (merchant_id,))
     row = cur.fetchone()
-    if not row or not row[0]:
-        raise ValueError(f"Merchant {merchant_id} not found in dim_merchants (or has no timezone).")
-    return row[0]
+    if not row or not all(row):
+        raise ValueError(f"Merchant {merchant_id} not found in dim_merchants "
+                         "(or has no domain/currency/timezone).")
+    stored_domain, stored_currency, stored_timezone = row
+    tz_name = compare_store_settings(merchant_id, stored_domain, stored_currency,
+                                     stored_timezone, shop)
+    if tz_name != stored_timezone:
+        print(f"[shopify] WARNING merchant {merchant_id}: time zone changed from "
+              f"{stored_timezone} to {tz_name} in Shopify. Updated dim_merchants; new "
+              f"orders and refunds use {tz_name}; those already loaded keep their dates.")
+        cur.execute("UPDATE dim_merchants SET timezone = %s WHERE merchant_id = %s",
+                    (tz_name, merchant_id))
+    return tz_name
 
 
 def local_date(timestamp: str, tz_name: str) -> date:
@@ -609,9 +806,11 @@ def extract_and_load_orders(days_back=7):
     try:
         with conn.cursor() as cur:
             # Read once per run: every order of this store uses the same timezone.
-            tz_name = get_merchant_timezone(cur, merchant_id)
-            # End the read's transaction now. Otherwise the connection sits
-            # "idle in transaction" through the first page's Shopify requests
+            # Also checks our copy against Shopify's settings (stops if the
+            # currency changed, follows a time zone change).
+            tz_name = check_store_settings(cur, merchant_id)
+            # End the read's transaction now (and save a time zone update).
+            # Otherwise the connection sits "idle in transaction" through the first page's Shopify requests
             # and pauses (up to a minute), which some databases cut off.
             conn.commit()
 
@@ -737,6 +936,9 @@ def extract_and_load_orders(days_back=7):
 
                 # 3. Refunds after their orders (the foreign key needs the order row).
                 # Same transaction, so a page's orders and refunds commit together.
+                # NOT updated on purpose: refund_timestamp / refund_date. Like
+                # order_date, a refund's day is fixed once loaded, so a closed
+                # month never changes (e.g. after a store time zone change).
                 if refund_rows:
                     refund_upsert = """
                     INSERT INTO fact_refunds (
@@ -744,8 +946,6 @@ def extract_and_load_orders(days_back=7):
                         refund_amount, note
                     ) VALUES %s
                     ON CONFLICT (merchant_id, refund_id) DO UPDATE SET
-                        refund_timestamp = EXCLUDED.refund_timestamp,
-                        refund_date = EXCLUDED.refund_date,
                         refund_amount = EXCLUDED.refund_amount,
                         note = EXCLUDED.note;
                     """
