@@ -15,6 +15,7 @@
 --             new_customers add up across channels to the shop's real totals
 --             (view_daily_summary).
 --        Ratios that combine both: cost_per_order, cac, roas.
+--        Tagging health: orders_with_utm, tagged_share (see the SELECT).
 --
 -- Why a separate "R__" file: a view stores no data; see docs/database-sop.md.
 -- When to run: AFTER sql/tables.sql. Applied by scripts/migrate.py (one
@@ -26,7 +27,8 @@
 --                         order_date, financial_status, gross_sales,
 --                         discount_amount, last_visit_source,
 --                         last_visit_utm_source, last_visit_utm_medium,
---                         last_visit_ad_click, attribution_ready)
+--                         last_visit_utm_campaign, last_visit_ad_click,
+--                         attribution_ready)
 --   fact_refunds         (merchant_id, order_id, refund_date, refund_amount)
 --   fact_ad_spend_daily  (merchant_id, spend_date, channel, ad_spend, currency,
 --                         impressions, clicks, meta_reported_conv,
@@ -52,6 +54,14 @@
 --   Unknown  no usable visit data: POS / draft / API orders, journey not
 --            ready yet (attribution_ready FALSE), or loaded before the visit
 --            columns existed.
+-- In practice UTM tags decide Google and TikTok too: Shopify stores
+-- landingPage WITHOUT its query string (dev store checks 2026-11-23 and
+-- 2026-11-29, orders #1001-#1012: "?gclid=test123&utm_source=google..." was
+-- stored as "https://<shop>/", UTMs kept in utmParameters, gclid lost), so
+-- last_visit_ad_click is almost always NULL and the click-id rules rarely or
+-- never match. They stay as a harmless backup in case Shopify ever keeps
+-- the query. Merchants are told to tag every ad with UTMs
+-- (docs/metrics-for-merchants.md "Tag your ads").
 -- On purpose the rules UNDER-count rather than over-claim: an ad click that
 -- can't be proven lands in Other, never in an ad channel. Unknown is a row of
 -- its own so the merchant can see how much is unattributed.
@@ -105,7 +115,13 @@ CREATE VIEW view_channel_summary AS
                        ('facebook', 'fb', 'instagram', 'ig', 'meta', 'an', 'msg', 'messenger')
                   AND p.is_paid                                 THEN 'Meta'
                 ELSE 'Other'
-            END                                                 AS channel
+            END                                                 AS channel,
+            -- Tagging health: did the last visit carry ANY UTM tag? Only
+            -- counted once Shopify's visit data is ready.
+            (o.attribution_ready IS TRUE
+             AND (o.last_visit_utm_source IS NOT NULL
+                  OR o.last_visit_utm_medium IS NOT NULL
+                  OR o.last_visit_utm_campaign IS NOT NULL)) AS has_utm
         FROM fact_orders o
         -- "Paid medium" worked out once per order (rules in the header).
         -- m = the medium in lower case (NULL when the link had none).
@@ -139,7 +155,8 @@ CREATE VIEW view_channel_summary AS
             oc.channel,
             count(*)                                            AS orders,
             count(f.order_id)                                   AS new_customers,
-            sum(oc.order_sales)                                 AS order_sales
+            sum(oc.order_sales)                                 AS order_sales,
+            count(*) FILTER (WHERE oc.has_utm)                  AS orders_with_utm
         FROM order_channels oc
         LEFT JOIN first_orders f
                ON f.merchant_id = oc.merchant_id
@@ -238,6 +255,15 @@ CREATE VIEW view_channel_summary AS
     -- minus that day's refunds of this channel's orders.
     COALESCE(o.order_sales, 0.00) - COALESCE(r.refunds, 0.00)   AS net_sales,
     COALESCE(r.refunds, 0.00)                                   AS refunds,
+    -- Tagging health: how many of this channel's orders came from a link
+    -- with UTM tags, and what share that is (0.25 = 1 order in 4). Example:
+    -- Other has 40 orders and only 2 with tags while you run ads -> your
+    -- ads are probably untagged and their sales hide in Other. NULL share
+    -- when there are no orders. For a whole day, add orders_with_utm and
+    -- orders over the channels (leave out Unknown: no visit data) and divide.
+    COALESCE(o.orders_with_utm, 0)                              AS orders_with_utm,
+    CASE WHEN COALESCE(o.orders, 0) > 0
+         THEN round(o.orders_with_utm::numeric / o.orders, 4) END AS tagged_share,
     -- 3. Ratios combining both. NULL when the divisor is 0 or there is no
     -- shop-currency spend (Other / Unknown have none: their orders are not
     -- "free", they just have no ad cost we know).

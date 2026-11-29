@@ -147,17 +147,84 @@ these add up to your real totals.
 *Example: Meta spent 300 and brought 10 orders worth 900 → cost per order 30,
 ROAS 3.0.*
 
-How we decide the channel: a link from an ad carries a marker. Google and
-TikTok add one to every ad click automatically. For Meta, add URL parameters
-to your ads (for example `utm_source=facebook&utm_medium=paid`). Without
-them, we can't tell a Meta ad from an unpaid Facebook post, so those orders
-show under **Other**. We'd rather show too few orders for an ad channel than
-claim orders it didn't bring.
+How we decide the channel: a link from an ad carries a small label at the
+end of the web address, called a **UTM tag** (for example
+`?utm_source=google&utm_medium=cpc`). Shopify saves these labels with the
+order, and we read them. Google and TikTok also add their own click code to
+every ad link (`gclid`, `ttclid`), but **Shopify does not keep those codes**,
+so we can't use them. In short: **every ad needs UTM tags**, on all three
+platforms. Without them the order shows under **Other**, never under the
+ad channel. We'd rather show too few orders for an ad channel than claim
+orders it didn't bring.
 
 **Other** = visits from anywhere else (search results, email, typing your
-address). **Unknown** = orders without visit data: orders made in person or
-by your team, visits we couldn't track (for example a blocked tracker or
-another device), or orders whose data Shopify is still preparing.
+address, ads without UTM tags). **Unknown** = orders without visit data:
+orders made in person or by your team, visits we couldn't track (for
+example a blocked tracker or another device), or orders whose data Shopify
+is still preparing.
+
+### Tag your ads (once per ad account, about 5 minutes)
+
+Copy the text exactly. The part in braces, like `{campaignid}`, is filled
+in by the platform with your campaign, so you can tell campaigns apart.
+
+**Google Ads** (one setting covers every campaign):
+
+1. Click **Admin** (the gear icon) → **Account settings** → **Tracking
+   template**.
+2. In the **Final URL suffix** field, paste (no `?` in front):
+   `utm_source=google&utm_medium=cpc&utm_campaign={campaignid}`
+3. Click **Save**.
+
+Google shows the campaign as a number (its id), not its name. A campaign
+can also have its own Final URL suffix (Campaigns → Settings → pencil in
+the **Tracking template** column), which may replace the account one for
+that campaign: leave it empty, or paste the same text there too.
+
+**TikTok Ads Manager** (per ad):
+
+1. Open the ad (new, or **Edit** an existing one) and go to the
+   **Destination** part, where the website URL is.
+2. Under **URL**, click **Build URL parameters**.
+3. Fill in the UTM fields:
+
+   | Field | Value |
+   |---|---|
+   | Source (`utm_source`) | `tiktok` |
+   | Medium (`utm_medium`) | `paid` |
+   | Campaign (`utm_campaign`) | `__CAMPAIGN_NAME__` |
+
+   or, where you can type the whole text, paste:
+   `utm_source=tiktok&utm_medium=paid&utm_campaign=__CAMPAIGN_NAME__`
+4. Save or publish the ad.
+
+TikTok can also add UTM tags by itself; if you use that, check (below) that
+the link really shows `utm_medium=paid`, otherwise type the values above.
+
+**Meta Ads Manager** (Facebook and Instagram, per ad):
+
+1. Open the ad (new, or **Edit** an existing one) and scroll to
+   **Tracking**.
+2. In the **URL parameters** field, paste:
+   `utm_source=facebook&utm_medium=paid&utm_campaign={{campaign.name}}`
+3. Click **Publish**.
+
+Meta may already add `utm_source=facebook&utm_medium=paid` to Shopify
+stores by itself; pasting the text anyway does no harm.
+
+**Check that it works** (do this once per platform):
+
+1. Open your own ad (for example from the ad preview) and click its link.
+2. Look at the address bar of the page that opens. It should contain your
+   tags, for example
+   `yourshop.com/products/mug?utm_source=google&utm_medium=cpc&utm_campaign=123456789`.
+3. No `utm_` in the address? The tag is missing or in the wrong field; go
+   back to the steps above.
+
+Clicking your own ad can cost a few cents of ad money; one click is enough.
+If you use other words (for example `utm_medium=social`), tell us: orders
+are only counted for an ad channel when the medium says it was paid
+(`paid`, `cpc`, `ppc`, `cpm`, `ad` or `ads`).
 
 > Internal: rules in sql/repeatable/R__view_channel_summary.sql; follow-ups
 > in docs/todo.md "Channel attribution: follow-ups".

@@ -417,7 +417,11 @@ decided yet. Discuss before starting the items below.
     token in `_token_cache` must be per store, and dropped on an HTTP 401
     from GraphQL (token revoked mid-run), then fetched again once. Today
     each run is one store and exits, so a 401 just fails that run (PR #18
-    review, 2026-11-24).
+    review, 2026-11-24). The token messages then also need the
+    `merchant_id` (today they name only the store domain).
+  - Refund days are fixed once loaded (like `order_date`), so a refund row
+    stored with a wrong day (e.g. by an old bug) is not corrected by a
+    re-sync; fixing it takes a manual UPDATE of that row.
 - [ ] **Each store has its own rate-limit bucket**, so stores can sync side
   by side without slowing each other down; one store's syncs still run one
   at a time.
@@ -513,7 +517,8 @@ decided yet. Discuss before starting the items below.
   order's first and last visit (Shopify `customerJourneySummary`) and
   `view_channel_summary` credits each order to Meta / Google / TikTok /
   Other / Unknown by its LAST visit (rules in that view's header).
-  1. **Check on a dev store:** place orders through links with UTM tags and
+  1. ~~**Check on a dev store:**~~ **Done 2026-11-29** (click-id question
+     answered; one real-ad check still open, see 1a). Place orders through links with UTM tags and
      with `gclid` / `fbclid` / `ttclid`, and confirm the stored values and
      the channel. Also check how soon `ready` turns true (an order is
      re-read on every sync while it was updated in the last 7 days, so a
@@ -531,13 +536,48 @@ decided yet. Discuss before starting the items below.
      - The dev store password page becomes the first visit's landing page
        (`/password`); enter the password first, then open the test link.
      - `ready` was still false ~30 minutes after two orders; re-sync later.
-  2. **Tell merchants to tag their ads.** Meta: add URL parameters
-     `utm_source=facebook&utm_medium=paid` (or `{{site_source_name}}`) to
-     every ad; Google: keep auto-tagging on; TikTok: keep `ttclid` / add
-     UTMs. Without tags a paid Meta click lands in "Other", never in Meta:
-     the numbers are undercounted, never over-claimed.
-  3. **Merchant page:** explain the channel rules and the "Unknown" share
-     (POS, draft orders, blocked tracking, other device).
+     **Dev store run 2026-11-29 (#1011, #1012), cause confirmed:** every
+     stored `landingPage` lacks its query string, even where Shopify read
+     the UTMs from it, and Shopify's CustomerVisit docs list no field for
+     click ids. `?gclid=test123&utm_source=google&utm_medium=cpc` -> UTMs
+     kept, gclid gone, channel **Google** (via UTMs).
+     `?utm_source=google&utm_medium=cpc&utm_campaign=brand` -> Google, campaign
+     `brand` stored. Ready ~5-10 min after the order.
+     **Decided:** UTMs on every ad, all three platforms; the click-id rule
+     stays as a harmless backup (comments in `view_channel_summary` and
+     near `AD_CLICK_PARAMS` in `etl/extract_shopify.py`).
+  1a. [ ] **Still open: a REAL ad click.** What does a real Google / TikTok
+     ad click (referrer google.com, tiktok.com) give in `source` /
+     `sourceType`? If Shopify labels it reliably (e.g. source "Google" plus a
+     paid type), it could catch untagged ads; needs a live ad with a few
+     euros of budget.
+  2. ~~**Tell merchants to tag their ads.**~~ **Done 2026-11-29:**
+     docs/metrics-for-merchants.md "Tag your ads", one block per platform.
+     Settings checked 2026-11-29 in the official help pages:
+     - Google Ads "Final URL suffix" (Admin → Account settings → Tracking
+       template; campaign level in Campaigns → Settings), ValueTrack
+       `{campaignid}` (Google has no campaign-name ValueTrack):
+       https://support.google.com/google-ads/answer/9054021,
+       https://support.google.com/google-ads/answer/6305348
+     - TikTok "Build URL parameters" under the ad's URL, macro
+       `__CAMPAIGN_NAME__`; read from the search excerpts of
+       https://ads.tiktok.com/resources/help/article/how-to-add-url-parameters-to-your-website-url-in-tiktok-ads-manager
+       and https://ads.tiktok.com/help/article/track-offsite-web-events-with-utm-parameters
+       (the site could not be opened directly: re-check the labels once).
+     - Meta "Tracking" → "URL parameters" field, macro `{{campaign.name}}`:
+       https://www.facebook.com/business/help/1016122818401732,
+       https://www.facebook.com/business/help/2360940870872492 . Meta says it
+       may auto-add `utm_source=facebook&utm_medium=paid` for Shopify stores.
+  3. ~~**Merchant page:** explain the channel rules and the "Unknown" share
+     (POS, draft orders, blocked tracking, other device).~~ Done (same
+     section).
+  3a. [ ] **Tagging health.** CODE DONE 2026-11-29: `view_channel_summary`
+     has `orders_with_utm` (orders whose last visit had any UTM tag, once
+     the visit data is ready) and `tagged_share` (that / orders, NULL with
+     no orders); test in `tests/test_metric_views.py`. Still open: redeploy
+     the view on the TEST DB (`python scripts/migrate.py`), and later the
+     app warning "most orders show as Other, your ads may be missing tags"
+     (e.g. when Other has many orders, a low share, and there is ad spend).
   4. **Check real UTM spellings with the first real store.** UTM tags are
      free text typed by merchants and their tools, so a dev store can't show
      what real stores use. Read-only, per merchant: `SELECT
