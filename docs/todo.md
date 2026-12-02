@@ -476,9 +476,11 @@ decided yet. Discuss before starting the items below.
     once it took money (decided 2026-11-29: keep ours, a report of real
     earnings cannot count money not received). Shown as EXPLAINED; say it
     on the merchant page.
-  - 23 Nov: all numbers equal. 29 Nov: discounts equal; Shopify's report
-    showed the two refunds (1,579.90) as 0 minutes after they were made
-    (report lag?), to recheck.
+  - 23 Nov: all numbers equal. 29 Nov: discounts and refunds (1,579.90)
+    equal, orders / gross / net differ only by the unpaid order. Shopify's
+    report LAGS after refunds: 0 at first, the first refund after ~45 min,
+    both by 2026-12-02. So a DIFF on refunds right after a refund is not a
+    bug: run the script again later.
   - Still to cover: a refund in a LATER month, the refund reason (`note`),
     shipping, tax. Refund method (original payment / store credit) is not
     stored: it does not change any number we show; add it only if a
