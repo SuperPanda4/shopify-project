@@ -27,7 +27,7 @@ Known reasons for a DIFF that is not a bug:
   * Test orders (test card / Bogus Gateway): both sides leave them out.
 
 Run (after a sync, against the TEST database only):
-    python scripts/compare_with_shopify.py                 # last 7 days
+    python scripts/compare_with_shopify.py                 # last 7 full days (to yesterday)
     python scripts/compare_with_shopify.py --since 2026-11-01 --until 2026-11-30
 
 Uses from .env: TEST_DATABASE_URL, MERCHANT_ID, SHOPIFY_STORE_DOMAIN and the
@@ -59,32 +59,50 @@ from etl import extract_shopify as shopify  # noqa: E402  (reads .env at import)
 PAID_STATUSES = ("paid", "partially_refunded", "refunded")
 
 
-def shopify_report(merchant_id: int, since: date, until: date) -> dict:
-    """{day: {"orders", "gross", "discounts", "returns", "net"}} from Shopify.
+def parse_report(table: dict) -> dict:
+    """Turn ShopifyQL's tableData into {day: {"orders", "gross", ...}}.
 
-    Shopify sends discounts and returns as negative amounts; they are turned
-    positive here so both sides use the same sign.
+    Rows are read by COLUMN NAME: as a dict per row (what API 2026-10
+    returns, e.g. {"day": "2026-11-29", "orders": "6", ...}) or, should a
+    version send positional lists, matched to `columns` by position. A
+    missing column gives a clear error instead of a KeyError deep inside.
+    Shopify sends discounts and returns as NEGATIVE amounts (-72.99); they
+    are made positive here, so both sides use the same sign.
     """
+    names = [c["name"] for c in (table.get("columns") or [])]
+    needed = ("day", "orders", "gross_sales", "discounts", "returns", "net_sales")
+    report = {}
+    for raw in table.get("rows") or []:
+        row = raw if isinstance(raw, dict) else dict(zip(names, raw))
+        missing = [n for n in needed if n not in row]
+        if missing:
+            raise RuntimeError(f"Shopify's report has no column(s) {missing}; got {sorted(row)}")
+        report[str(row["day"])[:10]] = {
+            "orders": int(row["orders"] or 0),
+            "gross": Decimal(str(row["gross_sales"] or 0)),
+            "discounts": abs(Decimal(str(row["discounts"] or 0))),
+            "returns": abs(Decimal(str(row["returns"] or 0))),
+            "net": Decimal(str(row["net_sales"] or 0)),
+        }
+    return report
+
+
+def shopify_report(merchant_id: int, since: date, until: date) -> dict:
+    """{day: {"orders", "gross", "discounts", "returns", "net"}} from Shopify."""
+    # Safe to build with an f-string: `since` / `until` are real `date`
+    # objects (parsed by date.fromisoformat in main), so they can only print
+    # as YYYY-MM-DD. Never pass raw user text into this query.
     query = (
         "FROM sales SHOW orders, gross_sales, discounts, returns, net_sales "
         f"GROUP BY day SINCE {since.isoformat()} UNTIL {until.isoformat()}"
     )
     gql = """query Report($q: String!) {
-      shopifyqlQuery(query: $q) { tableData { rows } parseErrors }
+      shopifyqlQuery(query: $q) { tableData { columns { name } rows } parseErrors }
     }"""
     data = shopify.graphql_request(gql, {"q": query}, merchant_id)["shopifyqlQuery"]
     if data.get("parseErrors"):
         raise RuntimeError(f"ShopifyQL could not read the query: {data['parseErrors']}")
-    report = {}
-    for row in (data.get("tableData") or {}).get("rows") or []:
-        report[row["day"][:10]] = {
-            "orders": int(row.get("orders") or 0),
-            "gross": Decimal(str(row.get("gross_sales") or 0)),
-            "discounts": -Decimal(str(row.get("discounts") or 0)),
-            "returns": -Decimal(str(row.get("returns") or 0)),
-            "net": Decimal(str(row.get("net_sales") or 0)),
-        }
-    return report
+    return parse_report(data.get("tableData") or {})
 
 
 def our_report(cur, merchant_id: int, since: date, until: date) -> dict:
@@ -174,11 +192,17 @@ def compare(shop: dict, ours: dict) -> int:
 
 
 def main() -> int:
+    # Default: the last 7 FULL days, ending yesterday. Today is not finished
+    # and Shopify's report lags, so including it would raise false DIFFs.
+    # (date.today() is this machine's date; on CI that is UTC. Close enough
+    # for a 7-day window; pass --since/--until for exact store days.)
+    yesterday = date.today() - timedelta(days=1)
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--since", type=date.fromisoformat,
-                        default=date.today() - timedelta(days=7), help="first day, YYYY-MM-DD")
-    parser.add_argument("--until", type=date.fromisoformat, default=date.today(),
-                        help="last day, YYYY-MM-DD (default today)")
+                        default=yesterday - timedelta(days=6),
+                        help="first day, YYYY-MM-DD (default: 7 full days ago)")
+    parser.add_argument("--until", type=date.fromisoformat, default=yesterday,
+                        help="last day, YYYY-MM-DD (default: yesterday)")
     args = parser.parse_args()
 
     db_url = os.getenv("TEST_DATABASE_URL")

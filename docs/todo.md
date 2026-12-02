@@ -13,6 +13,17 @@ How schema changes are deployed is described in
 
 These tasks run once, when the first real merchant data goes live.
 
+- [ ] **Clean test orders out of the database (before launch).** Since
+  PR #20 the sync skips Shopify test orders (`test` flag), but orders
+  loaded BEFORE that change stay in `fact_orders` / `fact_refunds` (with
+  their customers) and would count as sales. We do not store the flag, so:
+  for each merchant already synced, ask Shopify for the `test` flag of the
+  loaded order ids (read-only), list the test ones, and delete them (with
+  their refunds and customers left without orders) only after explicit
+  confirmation (rules.md §1). Dev store merchant 2001: done on 2026-11-29
+  (11 orders, 10 customers). Then run `scripts/compare_with_shopify.py`:
+  no DIFF may remain.
+
 - [ ] **Freeze the baseline.** Copy `sql/tables.sql` to
   `sql/migrations/V001__baseline.sql`. From then on, never edit
   `tables.sql` or `V001`.
@@ -485,7 +496,7 @@ decided yet. Discuss before starting the items below.
     shipping, tax. Refund method (original payment / store credit) is not
     stored: it does not change any number we show; add it only if a
     "store credit outstanding" figure is ever wanted.
-- [ ] **Automate the comparison with Shopify's report.** Two steps:
+- [ ] **Automate the comparison with Shopify's report.** Two steps (today the tests run on every PR only, not nightly):
   1. **Nightly job (first):** a scheduled GitHub Actions workflow runs the
      Shopify sync and then `scripts/compare_with_shopify.py` every night.
      If anything differs (exit code 1), the job fails and GitHub emails us.

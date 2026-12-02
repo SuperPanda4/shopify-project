@@ -384,7 +384,7 @@ Set these in your `.env` file.
 | Variable | Required | Description |
 |---|---|---|
 | `DATABASE_URL` | ✅ | Postgres connection string the ETL jobs write to |
-| `PROD_DATABASE_URL` | Manual prod deploys only | Production Postgres, used **only** when a person deploys schema changes to production by hand ([docs/database-sop.md](docs/database-sop.md) §2). No code reads it automatically and no workflow gets it. |
+| `PROD_DATABASE_URL` | Manual prod deploys only | Production Postgres, used **only** when a person deploys schema changes to production by hand ([docs/database-sop.md](docs/database-sop.md) §2). No code connects to it automatically and no workflow gets it. `scripts/compare_with_shopify.py` only reads its value to refuse to run when `TEST_DATABASE_URL` equals it. |
 | `TEST_DATABASE_URL` | ✅ for seeding | Test Postgres used by the seed script, the migration runner (default target) and `daily_seed.yml`. Required by the seed, which stops if it is unset and never falls back to `DATABASE_URL`. |
 | `MERCHANT_ID` | ✅ | `dim_merchants.merchant_id` that the API credentials below belong to |
 
@@ -396,6 +396,7 @@ Set these in your `.env` file.
 | `SHOPIFY_CLIENT_ID` | ✅* | Client ID of the app in the Dev Dashboard. With the secret below, the sync fetches a 24-hour access token itself (client credentials grant; works for stores in the app's own organization, e.g. a dev store) |
 | `SHOPIFY_CLIENT_SECRET` | ✅* | Client secret of that app. Never commit or print it |
 | `SHOPIFY_ADMIN_ACCESS_TOKEN` | | Optional fixed token (older custom apps). When set and not empty it is used instead of the client ID / secret (*then those two are not needed) |
+| (app permissions) | ✅ | Set on the app in the Dev Dashboard: `read_orders`, `read_customers` for the sync; `read_reports` for `scripts/compare_with_shopify.py` (Shopify's own sales report) |
 | `SHOPIFY_API_VERSION` | | Default `2026-10` (latest stable as of Nov 2026; Shopify supports each version ~12 months) |
 
 ### Meta Ads
@@ -489,7 +490,7 @@ Shopify settings from `.env`).
 **Run it** (after `python -m etl.extract_shopify`):
 
 ```bash
-python scripts/compare_with_shopify.py                                  # last 7 days
+python scripts/compare_with_shopify.py                                  # last 7 full days (to yesterday)
 python scripts/compare_with_shopify.py --since 2026-11-01 --until 2026-11-30
 ```
 
