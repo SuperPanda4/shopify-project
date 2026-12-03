@@ -13,6 +13,17 @@ How schema changes are deployed is described in
 
 These tasks run once, when the first real merchant data goes live.
 
+- [ ] **Clean test orders out of the database (before launch).** Since
+  PR #20 the sync skips Shopify test orders (`test` flag), but orders
+  loaded BEFORE that change stay in `fact_orders` / `fact_refunds` (with
+  their customers) and would count as sales. We do not store the flag, so:
+  for each merchant already synced, ask Shopify for the `test` flag of the
+  loaded order ids (read-only), list the test ones, and delete them (with
+  their refunds and customers left without orders) only after explicit
+  confirmation (rules.md §1). Dev store merchant 2001: done on 2026-11-29
+  (11 orders, 10 customers). Then run `scripts/compare_with_shopify.py`:
+  no DIFF may remain.
+
 - [ ] **Freeze the baseline.** Copy `sql/tables.sql` to
   `sql/migrations/V001__baseline.sql`. From then on, never edit
   `tables.sql` or `V001`.
@@ -468,6 +479,34 @@ decided yet. Discuss before starting the items below.
   `read_reports`). Every difference is either a bug or a definition we must
   explain on the merchant page (e.g. Shopify counts shipping or tax in a
   total we leave out). Repeat after any change to a view's formula.
+  **Started 2026-11-29:** `scripts/compare_with_shopify.py` does it per day
+  (README "Compare our numbers with Shopify's own report"). Findings:
+  - **Test orders** (test card / Bogus Gateway) are left out of Shopify's
+    reports; the sync now skips them too (`test` flag).
+  - **Unpaid orders:** Shopify counts a sale when the order is placed, we
+    once it took money (decided 2026-11-29: keep ours, a report of real
+    earnings cannot count money not received). Shown as EXPLAINED; say it
+    on the merchant page.
+  - 23 Nov: all numbers equal. 29 Nov: discounts and refunds (1,579.90)
+    equal, orders / gross / net differ only by the unpaid order. Shopify's
+    report LAGS after refunds: 0 at first, the first refund after ~45 min,
+    both by 2026-12-02. So a DIFF on refunds right after a refund is not a
+    bug: run the script again later.
+  - Still to cover: a refund in a LATER month, the refund reason (`note`),
+    shipping, tax. Refund method (original payment / store credit) is not
+    stored: it does not change any number we show; add it only if a
+    "store credit outstanding" figure is ever wanted.
+- [ ] **Automate the comparison with Shopify's report.** Two steps (today the tests run on every PR only, not nightly):
+  1. **Nightly job (first):** a scheduled GitHub Actions workflow runs the
+     Shopify sync and then `scripts/compare_with_shopify.py` every night.
+     If anything differs (exit code 1), the job fails and GitHub emails us.
+     Free and predictable, no AI needed. Needs the test store's Shopify
+     credentials and `TEST_DATABASE_URL` as GitHub secrets.
+  2. **Investigating agent (later):** when the nightly job fails, a Claude
+     agent looks at that day's orders and refunds and writes a short
+     explanation (e.g. "refund of order #1017 not yet in Shopify's
+     report"). Most useful once real stores are connected. It costs AI
+     usage per run and needs read-only access to the test DB and the store.
 - [ ] **Merchant page: how we calculate your numbers.** Once the web-app
   decision is made (see "Launch: app install"), show each number's meaning,
   formula, example and what is included, left out or estimated, as a page

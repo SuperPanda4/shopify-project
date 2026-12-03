@@ -197,6 +197,9 @@ ALL_REFUNDS_PER_ORDER = 250
 #   customer (null for guests)  -> customer (null for guests)
 #   default_address.country_code-> defaultAddress.countryCodeV2
 #   refunds[]                   -> refunds (amounts via query 3)
+#   test                        -> test: TRUE for test orders (test card /
+#                                  Bogus Gateway, payment test mode). Skipped,
+#                                  see TEST ORDERS below.
 #   (new, no REST field)        -> customerJourneySummary: first / last visit
 #                                  before the order (source, UTM tags, landing
 #                                  page). Needs read_orders, already granted.
@@ -210,6 +213,7 @@ query OrdersChangedSince($first: Int!, $after: String, $query: String!, $lineIte
       id
       legacyResourceId
       createdAt
+      test
       displayFinancialStatus
       totalDiscountsSet { shopMoney { amount } }
       totalTaxSet { shopMoney { amount } }
@@ -808,6 +812,7 @@ def extract_and_load_orders(days_back=7):
     # committed before the failing one stay in the database.
     pages_committed = 0
     orders_committed = 0
+    test_orders_skipped = 0     # test orders seen and left out (see TEST ORDERS)
     try:
         with conn.cursor() as cur:
             # Read once per run: every order of this store uses the same timezone.
@@ -834,6 +839,16 @@ def extract_and_load_orders(days_back=7):
                 # DO UPDATE fails ("cannot affect row a second time").
                 customer_rows = {}
                 for order in orders:
+                    # TEST ORDERS: orders paid with a test card (e.g. the Bogus
+                    # Gateway, or a payment provider in test mode) are not real
+                    # sales. Shopify leaves them out of its own reports, so we
+                    # do too: no order, refund or customer row is written. The
+                    # flag is fixed once the order is placed.
+                    # Example: a merchant tries their checkout with card "1"
+                    # -> that 600 order is skipped, not counted as revenue.
+                    if order.get("test"):
+                        test_orders_skipped += 1
+                        continue
                     customer_row = customer_record(order, merchant_id)
                     if customer_row:
                         # Keep the FIRST row seen: a later order of the same customer
@@ -937,7 +952,8 @@ def extract_and_load_orders(days_back=7):
                     last_visit_ad_click = CASE WHEN EXCLUDED.attribution_ready IS TRUE OR fact_orders.attribution_ready IS NOT TRUE THEN EXCLUDED.last_visit_ad_click ELSE fact_orders.last_visit_ad_click END,
                     attribution_ready = CASE WHEN EXCLUDED.attribution_ready IS TRUE OR fact_orders.attribution_ready IS NOT TRUE THEN EXCLUDED.attribution_ready ELSE fact_orders.attribution_ready END;
                 """
-                execute_values(cur, upsert_query, order_records)
+                if order_records:   # a page can hold only test orders
+                    execute_values(cur, upsert_query, order_records)
 
                 # 3. Refunds after their orders (the foreign key needs the order row).
                 # Same transaction, so a page's orders and refunds commit together.
@@ -985,7 +1001,8 @@ def extract_and_load_orders(days_back=7):
 
     print(
         f"[shopify] sync complete for merchant {merchant_id}: {pages_committed} page(s), "
-        f"{orders_committed} orders (last {days_back} days)."
+        f"{orders_committed} orders (last {days_back} days); "
+        f"{test_orders_skipped} test order(s) skipped."
     )
 
 if __name__ == "__main__":
