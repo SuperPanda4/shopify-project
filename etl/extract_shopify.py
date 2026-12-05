@@ -247,7 +247,11 @@ query OrderLineItems($id: ID!, $after: String) {
 }
 """
 
-# Query 3: the refunded line items of ONE refund, 100 at a time.
+# Query 3: the refunded line items of ONE refund, 100 at a time, plus its
+# order adjustments (money refunded without an item, see refund_records).
+# Adjustments are a plain list, read from the first answer only; a refund
+# with more than REFUND_ADJUSTMENTS of them gets a warning (never seen).
+REFUND_ADJUSTMENTS = 20
 REFUND_LINE_ITEMS_QUERY = """
 query RefundLineItems($id: ID!, $after: String) {
   refund(id: $id) {
@@ -255,9 +259,18 @@ query RefundLineItems($id: ID!, $after: String) {
       pageInfo { hasNextPage endCursor }
       nodes { subtotalSet { shopMoney { amount } } }
     }
+    orderAdjustments(first: %d) { nodes { reason amountSet { shopMoney { amount } } } }
   }
 }
-"""
+""" % REFUND_ADJUSTMENTS
+
+# Order adjustment reasons that count as refunded merchandise money.
+# REFUND_DISCREPANCY = the merchant typed a refund amount instead of (or as
+# well as) picking items. Shopify sends it as the NEGATIVE of the extra money
+# refunded: a 749.95 refund with no item -> amount -749.95. Shopify's own
+# sales report counts it under Returns, and so do we. Shipping refunds
+# (SHIPPING_REFUND) stay out: Shopify reports them under shipping.
+REFUND_MONEY_REASONS = ("REFUND_DISCREPANCY",)
 
 
 # Query 4: ALL refunds of ONE order, used only when query 1 came back with a
@@ -612,11 +625,14 @@ def gross_sales(order: dict, merchant_id: int) -> Decimal:
 def refund_records(order: dict, merchant_id: int, tz_name: str) -> list:
     """fact_refunds rows for one Shopify order (one row per refund).
 
-    refund_amount = merchandise value refunded: the sum of
-    refundLineItems[].subtotalSet (after discounts, excluding tax). That is
-    the figure net sales subtracts. Shipping refunds and order adjustments
-    are not included yet (docs/todo.md). Costs one extra small query per
-    refund (query 3); most orders have no refunds.
+    refund_amount = merchandise money refunded, the figure net sales
+    subtracts (after discounts, excluding tax):
+      sum of refundLineItems[].subtotalSet      (items picked in the refund)
+      minus REFUND_DISCREPANCY adjustments       (amount typed by hand)
+    Examples: 1 item of 656.96 picked -> 656.96. No item, 749.95 typed ->
+    adjustment -749.95 -> 0 - (-749.95) = 749.95. Shipping refunds and other
+    adjustment reasons are not included (docs/todo.md). Costs one extra
+    small query per refund (query 3); most orders have no refunds.
     """
     refunds = order.get("refunds") or []
     if len(refunds) >= MAX_REFUNDS_PER_ORDER:
@@ -630,10 +646,17 @@ def refund_records(order: dict, merchant_id: int, tz_name: str) -> list:
                   f"{len(refunds)}+ refunds; only the first {ALL_REFUNDS_PER_ORDER} are loaded.")
     records = []
     for refund in refunds:
-        first_page = (graphql_request(REFUND_LINE_ITEMS_QUERY, {"id": refund["id"], "after": None},
-                                      merchant_id).get("refund") or {}).get("refundLineItems")
-        amount = _all_amounts(first_page, REFUND_LINE_ITEMS_QUERY, refund["id"],
+        detail = graphql_request(REFUND_LINE_ITEMS_QUERY, {"id": refund["id"], "after": None},
+                                 merchant_id).get("refund") or {}
+        amount = _all_amounts(detail.get("refundLineItems"), REFUND_LINE_ITEMS_QUERY, refund["id"],
                               "refundLineItems", "refund", "subtotalSet", merchant_id)
+        adjustments = (detail.get("orderAdjustments") or {}).get("nodes") or []
+        if len(adjustments) >= REFUND_ADJUSTMENTS:
+            print(f"[shopify] WARNING refund {refund.get('legacyResourceId')} has "
+                  f"{len(adjustments)}+ order adjustments; only the first "
+                  f"{REFUND_ADJUSTMENTS} are counted.")
+        amount -= sum((money(a.get("amountSet")) for a in adjustments
+                       if a.get("reason") in REFUND_MONEY_REASONS), Decimal("0.00"))
         records.append((
             int(refund["legacyResourceId"]),
             merchant_id,

@@ -9,7 +9,8 @@ How the fake Shopify works: every request is a POST of a GraphQL query.
 _FakeShopify looks at WHICH query was sent and answers like Shopify would:
   * OrdersChangedSince -> the next page of orders (pages given by the test);
   * OrderLineItems     -> the remaining line items of one big order;
-  * RefundLineItems    -> the refunded items of one refund.
+  * RefundLineItems    -> the refunded items of one refund, and its order
+                          adjustments (money refunded without an item).
 
 What it covers:
 * Customer handling: guest ("customer": null), customer missing, known customer.
@@ -17,7 +18,8 @@ What it covers:
 * Each loaded row carries the merchant_id from the mocked tenant lookup.
 * order_date is the merchant's LOCAL date (timestamp + merchant timezone).
 * Refunds become fact_refunds rows, one per refund, dated on the refund day,
-  with refund_amount = sum of refundLineItems[].subtotalSet.
+  with refund_amount = sum of refundLineItems[].subtotalSet minus
+  REFUND_DISCREPANCY adjustments (amount typed by hand, no item picked).
 * Field mapping: GraphQL ids/money/status -> the same columns as before
   (numeric ids, Decimal money, lowercase financial_status).
 * gross_sales sums ALL line items, also those past the first page.
@@ -152,12 +154,13 @@ class _FakeShopify:
 
     pages:            list of order lists, one per page of OrdersChangedSince
     refund_lines:     {refund gid: [subtotal, ...]} for RefundLineItems
+    refund_adjustments: {refund gid: [(reason, amount), ...]} for RefundLineItems
     more_line_items:  {order gid: [amount, ...]} for OrderLineItems
     all_refunds:      {order gid: [refund, ...]} for OrderRefunds
     """
 
     def __init__(self, pages, refund_lines=None, more_line_items=None, all_refunds=None,
-                 shop=None):
+                 shop=None, refund_adjustments=None):
         self.pages = pages
         # Answer to StoreSettings (check_store_settings). The default matches
         # the merchant row of tests/test_extract_shopify_db.py.
@@ -165,6 +168,7 @@ class _FakeShopify:
             "myshopifyDomain": "sync-db-test.myshopify.com",
             "currencyCode": "EUR", "ianaTimezone": "Europe/Athens"}
         self.refund_lines = refund_lines or {}
+        self.refund_adjustments = refund_adjustments or {}
         self.more_line_items = more_line_items or {}
         self.all_refunds = all_refunds or {}
         self.order_requests = []     # variables of every OrdersChangedSince call
@@ -186,9 +190,13 @@ class _FakeShopify:
                 "nodes": self.pages[index] if self.pages else []}}})
         if "RefundLineItems" in query:
             lines = self.refund_lines.get(variables["id"], [])
-            return _ok({"data": {"refund": {"refundLineItems": {
-                "pageInfo": {"hasNextPage": False, "endCursor": None},
-                "nodes": [{"subtotalSet": _money(a)} for a in lines]}}}})
+            adjustments = self.refund_adjustments.get(variables["id"], [])
+            return _ok({"data": {"refund": {
+                "refundLineItems": {
+                    "pageInfo": {"hasNextPage": False, "endCursor": None},
+                    "nodes": [{"subtotalSet": _money(a)} for a in lines]},
+                "orderAdjustments": {
+                    "nodes": [{"reason": r, "amountSet": _money(a)} for r, a in adjustments]}}}})
         if "OrderLineItems" in query:
             return _ok({"data": {"order": {"lineItems": _items(*self.more_line_items[variables["id"]])}}})
         raise AssertionError(f"unexpected query: {query[:40]}")
@@ -365,6 +373,38 @@ def test_refunds_become_fact_refunds_rows():
     assert [r[REF_DATE].isoformat() for r in refunds] == ["2026-02-02", "2026-03-05"]
     assert [r[REF_AMOUNT] for r in refunds] == [Decimal("10.00"), Decimal("30.00")]
     assert [r[REF_NOTE] for r in refunds] == ["damaged", None]
+
+
+def test_refund_by_typed_amount_counts_the_money():
+    """The real dev store case (#1014, 5 Dec 2026): the merchant typed 749.95
+    instead of picking the item. Shopify sends no refund line items, only an
+    order adjustment REFUND_DISCREPANCY of -749.95, and counts 749.95 under
+    Returns in its own report. Before the fix we stored 0.00."""
+    order = _order(33, refunds=[_refund(510, "2026-12-05T18:14:55Z")])
+    [refund] = _run_sync([order], table="fact_refunds", refund_adjustments={
+        "gid://shopify/Refund/510": [("REFUND_DISCREPANCY", "-749.95")]})
+    assert refund[REF_AMOUNT] == Decimal("749.95")
+
+
+def test_refund_with_items_and_typed_extra_adds_both():
+    """One item picked (50.00) plus 10.00 more typed by hand -> 60.00."""
+    order = _order(34, refunds=[_refund(511, "2026-12-05T10:00:00Z")])
+    [refund] = _run_sync([order], table="fact_refunds",
+                         refund_lines={"gid://shopify/Refund/511": ["50.00"]},
+                         refund_adjustments={"gid://shopify/Refund/511": [
+                             ("REFUND_DISCREPANCY", "-10.00")]})
+    assert refund[REF_AMOUNT] == Decimal("60.00")
+
+
+def test_shipping_refund_adjustment_is_not_merchandise():
+    """A refunded shipping fee is not a return of goods: Shopify reports it
+    under shipping, so refund_amount (merchandise) leaves it out."""
+    order = _order(35, refunds=[_refund(512, "2026-12-05T10:00:00Z")])
+    [refund] = _run_sync([order], table="fact_refunds",
+                         refund_lines={"gid://shopify/Refund/512": ["50.00"]},
+                         refund_adjustments={"gid://shopify/Refund/512": [
+                             ("SHIPPING_REFUND", "-5.00")]})
+    assert refund[REF_AMOUNT] == Decimal("50.00")
 
 
 def test_full_refund_list_fetches_all_refunds_of_that_order():
