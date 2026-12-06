@@ -285,7 +285,11 @@ After launch, each becomes its own `V` file.
   capture shipping refunds and the other order adjustment reasons
   (restocking fee, return shipping fee), which `refund_amount` excludes
   today. Refunds by typed amount (`REFUND_DISCREPANCY`) are included since
-  2026-12-05. Not checked on a real store yet: items picked AND a SMALLER
+  2026-12-05. Refunds of that kind loaded BEFORE that fix are stored as
+  0.00 and are corrected only when their order is synced again: for an
+  existing merchant, reload its history once (with the full-history sync:
+  set `dim_merchants.history_loaded_at` back to NULL; the next run reloads
+  every month). Not checked on a real store yet: items picked AND a SMALLER
   amount typed (we expect a positive adjustment, subtracted).
 - [ ] **Product soft delete.** Add `dim_products.deleted_at` (or
   `is_active`) so products removed in Shopify are marked instead of deleted
@@ -525,8 +529,11 @@ decided yet. Discuss before starting the items below.
     no refunded items, only an order adjustment `REFUND_DISCREPANCY`
     (-749.95), and we stored 0.00. Fixed: those adjustments count too; all
     numbers OK after a re-sync.
-  - Still to cover: the refund reason (`note`), shipping, tax. Refund method (original payment / store credit) is not
-    stored: it does not change any number we show; add it only if a
+  - 5 Dec: item refund of Olga's discounted order (656.96 = 729.95 minus
+    the 72.99 discount) with the reason "Broken product": amount, day and
+    `note` all right, Shopify's report matched ~5 min later.
+  - Still to cover: shipping, tax. Refund method (original payment / store
+    credit) is not stored: it does not change any number we show; add it only if a
     "store credit outstanding" figure is ever wanted.
 - [ ] **Automate the comparison with Shopify's report.** Two steps (today the tests run on every PR only, not nightly):
   1. **Nightly job (first):** a scheduled GitHub Actions workflow runs the

@@ -396,6 +396,18 @@ def test_refund_with_items_and_typed_extra_adds_both():
     assert refund[REF_AMOUNT] == Decimal("60.00")
 
 
+def test_refund_with_items_and_smaller_typed_amount_subtracts():
+    """Item of 50.00 picked, but only 40.00 refunded: Shopify sends a
+    POSITIVE adjustment of +10.00 (money kept), so 50.00 - 10.00 = 40.00.
+    Pins the sign: flipping it or adding abs() would give 60.00."""
+    order = _order(36, refunds=[_refund(513, "2026-12-05T10:00:00Z")])
+    [refund] = _run_sync([order], table="fact_refunds",
+                         refund_lines={"gid://shopify/Refund/513": ["50.00"]},
+                         refund_adjustments={"gid://shopify/Refund/513": [
+                             ("REFUND_DISCREPANCY", "10.00")]})
+    assert refund[REF_AMOUNT] == Decimal("40.00")
+
+
 def test_shipping_refund_adjustment_is_not_merchandise():
     """A refunded shipping fee is not a return of goods: Shopify reports it
     under shipping, so refund_amount (merchandise) leaves it out."""

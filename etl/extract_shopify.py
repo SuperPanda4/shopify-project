@@ -642,7 +642,8 @@ def refund_records(order: dict, merchant_id: int, tz_name: str) -> list:
         data = graphql_request(ORDER_REFUNDS_QUERY, {"id": order["id"]}, merchant_id)
         refunds = (data.get("order") or {}).get("refunds") or refunds
         if len(refunds) >= ALL_REFUNDS_PER_ORDER:
-            print(f"[shopify] WARNING order {order.get('legacyResourceId')} has "
+            print(f"[shopify] WARNING merchant {merchant_id} order "
+                  f"{order.get('legacyResourceId')} has "
                   f"{len(refunds)}+ refunds; only the first {ALL_REFUNDS_PER_ORDER} are loaded.")
     records = []
     for refund in refunds:
@@ -652,7 +653,8 @@ def refund_records(order: dict, merchant_id: int, tz_name: str) -> list:
                               "refundLineItems", "refund", "subtotalSet", merchant_id)
         adjustments = (detail.get("orderAdjustments") or {}).get("nodes") or []
         if len(adjustments) >= REFUND_ADJUSTMENTS:
-            print(f"[shopify] WARNING refund {refund.get('legacyResourceId')} has "
+            print(f"[shopify] WARNING merchant {merchant_id} refund "
+                  f"{refund.get('legacyResourceId')} has "
                   f"{len(adjustments)}+ order adjustments; only the first "
                   f"{REFUND_ADJUSTMENTS} are counted.")
         amount -= sum((money(a.get("amountSet")) for a in adjustments
