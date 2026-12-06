@@ -286,33 +286,53 @@ def test_month_windows_same_month_is_one_unfiltered_window():
                                  datetime(2026, 12, 5, tzinfo=timezone.utc)) == [""]
 
 
-def test_first_sync_loads_every_month_then_marks_history_loaded():
-    """history_loaded_at NULL: one window per month, every window's orders
-    are loaded, then history_loaded_at is set."""
+def test_first_sync_loads_recent_window_then_every_month_then_marks_history_loaded():
+    """history_loaded_at NULL: the usual recent window FIRST (today's orders
+    never wait for the history), then one window per month, then
+    history_loaded_at is set."""
     opened = datetime.now(timezone.utc) - timedelta(days=70)    # 3 or 4 months
     windows = shopify.month_windows(opened, datetime.now(timezone.utc))
-    fake = _FakeShopify(None, history_access=_history_access(opened),
+    fake = _FakeShopify([[_order(799)]], history_access=_history_access(opened),
                         pages_by_query={w: [[_order(800 + i)]] for i, w in enumerate(windows)})
     conn, cur = _history_conn(None)
 
     rows = _run(fake, conn=conn)["fact_orders"]
 
-    assert [v["query"] for v in fake.order_requests] == windows
-    assert sorted(r[0] for r in rows) == [800 + i for i in range(len(windows))]
+    queries = [v["query"] for v in fake.order_requests]
+    assert queries[0].startswith("updated_at:>=")
+    assert queries[1:] == windows
+    assert sorted(r[0] for r in rows) == [799] + [800 + i for i in range(len(windows))]
     assert _history_set(cur)
 
 
-def test_first_sync_without_read_all_orders_stops_before_loading():
-    """Without read_all_orders Shopify would return only 60 days and the load
-    would LOOK complete: stop with a clear message, load nothing."""
+def test_first_sync_without_read_all_orders_keeps_the_daily_sync(capsys):
+    """Without read_all_orders Shopify would return only 60 days, so the
+    history is NOT loaded and NOT marked as loaded (it would LOOK complete).
+    The usual recent window still loads, so a store whose permission is
+    pending (e.g. during Shopify's review) keeps its daily numbers."""
     opened = datetime.now(timezone.utc) - timedelta(days=400)
     fake = _FakeShopify([[_order(810)]],
                         history_access=_history_access(opened, scopes=("read_orders",)))
     conn, cur = _history_conn(None)
 
-    with pytest.raises(RuntimeError, match="read_all_orders"):
+    rows = _run(fake, conn=conn)["fact_orders"]
+
+    assert len(fake.order_requests) == 1
+    assert fake.order_requests[0]["query"].startswith("updated_at:>=")
+    assert [r[0] for r in rows] == [810]
+    assert not _history_set(cur)
+    out = capsys.readouterr().out
+    assert "read_all_orders" in out and "NOT loaded" in out
+
+
+def test_missing_store_opening_date_gives_a_clear_error():
+    """No shop.createdAt: a message naming the merchant, not a bare KeyError."""
+    fake = _FakeShopify([[_order(811)]], history_access={
+        "shop": {}, "currentAppInstallation": {"accessScopes": [{"handle": "read_all_orders"}]}})
+    conn, cur = _history_conn(None)
+
+    with pytest.raises(RuntimeError, match="opening date"):
         _run(fake, conn=conn)
-    assert fake.order_requests == []
     assert not _history_set(cur)
 
 
@@ -331,22 +351,27 @@ def test_later_syncs_load_only_recent_changes():
 
 
 def test_failed_history_load_does_not_mark_it_loaded():
-    """A window fails (Shopify error): the date stays NULL, so the next run
-    loads the history again (safe, every write is an upsert)."""
+    """An old month fails (Shopify error): the recent window and the months
+    before it stay loaded, the date stays NULL, so the next run loads the
+    history again (safe, every write is an upsert)."""
     opened = datetime.now(timezone.utc) - timedelta(days=70)
     windows = shopify.month_windows(opened, datetime.now(timezone.utc))
-    fake = _FakeShopify(None, history_access=_history_access(opened),
+    fake = _FakeShopify([[_order(829)]], history_access=_history_access(opened),
                         pages_by_query={windows[0]: [[_order(830)]]})
     conn, cur = _history_conn(None)
 
-    def failing_second_window(url, headers=None, json=None, timeout=None):
-        """Shopify answers the first month, then a GraphQL error (not retried)."""
-        if "OrdersChangedSince" in json["query"] and json["variables"]["query"] != windows[0]:
+    def failing_second_month(url, headers=None, json=None, timeout=None):
+        """Shopify answers the recent window and the first month, then a
+        GraphQL error for the second month (not retried)."""
+        if "OrdersChangedSince" in json["query"] and json["variables"]["query"] == windows[1]:
             return _ok({"errors": [{"message": "Internal error"}]})
         return fake(url, headers=headers, json=json, timeout=timeout)
 
     with pytest.raises(shopify.ShopifyGraphQLError):
-        _run(failing_second_window, conn=conn)
+        _run(failing_second_month, conn=conn)
+    # Recent window and first month were requested (and committed) first.
+    queries = [v["query"] for v in fake.order_requests]
+    assert queries[0].startswith("updated_at:>=") and queries[1] == windows[0]
     assert not _history_set(cur)
 
 

@@ -381,7 +381,10 @@ last 30 days. A new merchant with 3 years of orders would then see only one
 month, so a store's **first** sync loads everything since the store opened
 instead. "First" means `dim_merchants.history_loaded_at` is empty (NULL).
 
-- It loads one calendar month at a time (`created_at` windows). Shopify
+- It first loads the usual "changed in the last 30 days" window, so
+  today's orders never wait for the history (an old month that keeps
+  failing cannot freeze the daily numbers).
+- Then it loads one calendar month at a time (`created_at` windows). Shopify
   stops paging very deep lists (about 25,000 results), and a failure costs
   at most one month. Example: a store opened 2024-03-10 synced on
   2026-12-05 -> 34 windows, from "March 2024 and earlier" to "December 2026".
@@ -392,10 +395,14 @@ instead. "First" means `dim_merchants.history_loaded_at` is empty (NULL).
   upsert).
 - It needs the **`read_all_orders`** permission. Without it Shopify quietly
   returns only the last 60 days, and the load would look complete. The sync
-  checks the app's permissions first and stops with a clear message if it
-  is missing. On a dev store: add it to the app's access scopes in the Dev
-  Dashboard and release a new version. A public app must ask Shopify for
-  it (Partner Dashboard -> app -> API access), with a reason.
+  checks the app's permissions first. If it is missing, it loads the
+  30-day window only, prints a warning, and leaves `history_loaded_at`
+  empty, so the daily sync keeps working and the history loads on the
+  first run after the permission is granted. On a dev store: add it to the
+  app's access scopes in the Dev Dashboard, release a new version, then
+  approve it on the store (Dev Dashboard -> Install app -> Update). A
+  public app must ask Shopify for it (Dev Dashboard -> app -> Settings ->
+  Access requests), with a reason.
 - Until `history_loaded_at` is set, the dashboard should show "history
   still loading" instead of presenting incomplete totals as final.
 

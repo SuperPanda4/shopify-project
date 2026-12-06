@@ -837,9 +837,18 @@ def order_record(order: dict, merchant_id: int, tz_name: str) -> tuple:
 # other without gaps; order_date still comes from the store's time zone.
 # Each order arrives with its CURRENT refunds, so old refunds load too.
 #
+# The usual "changed in the last days_back days" window runs FIRST, then the
+# months: if an old month keeps failing, today's orders are still loaded
+# (the run then reports the failure, and the next run tries the history
+# again, because history_loaded_at stays NULL).
+#
 # Needs the read_all_orders permission: without it Shopify quietly returns
 # only the last 60 days, and the load would LOOK complete. So it is checked
-# first and the run stops with a clear message if it is missing.
+# first. If it is missing, the history is NOT loaded and NOT marked as
+# loaded: the run loads the usual recent window only and prints a warning.
+# A store's daily sync keeps working while the permission is pending (e.g.
+# while Shopify reviews the public app's request), and the history loads
+# on the first run after it is granted.
 HISTORY_ACCESS_QUERY = """
 query HistoryAccess {
   shop { createdAt }
@@ -875,19 +884,26 @@ def month_windows(opened: datetime, now: datetime) -> list:
     return windows
 
 
-def full_history_windows(merchant_id: int) -> list:
-    """Check the read_all_orders permission, then return month_windows from
-    the store's opening date to now. Raises RuntimeError if it is missing."""
+def full_history_windows(merchant_id: int):
+    """month_windows from the store's opening date to now, or None if the
+    app lacks read_all_orders (a warning is printed; nothing is raised, so
+    the caller still runs the usual recent window).
+    Raises RuntimeError if Shopify sends no opening date."""
     data = graphql_request(HISTORY_ACCESS_QUERY, {}, merchant_id)
     scopes = {s.get("handle") for s in
               ((data.get("currentAppInstallation") or {}).get("accessScopes") or [])}
     if FULL_HISTORY_SCOPE not in scopes:
-        raise RuntimeError(
-            f"Merchant {merchant_id}: the app lacks the {FULL_HISTORY_SCOPE} permission, so "
-            f"Shopify would return only the last 60 days of orders. Not loading the history: "
-            f"add {FULL_HISTORY_SCOPE} to the app (README, 'Full order history') and run again.")
-    opened = datetime.fromisoformat((data.get("shop") or {})["createdAt"])
-    return month_windows(opened, datetime.now(timezone.utc))
+        print(f"[shopify] WARNING merchant {merchant_id}: the app lacks the "
+              f"{FULL_HISTORY_SCOPE} permission, so Shopify would return only the last 60 "
+              f"days. Whole history NOT loaded (history_loaded_at stays empty; the next run "
+              f"tries again); loading the recent window only. Add {FULL_HISTORY_SCOPE} to "
+              f"the app (README, 'Full order history').")
+        return None
+    created_at = (data.get("shop") or {}).get("createdAt")
+    if not created_at:
+        raise RuntimeError(f"Merchant {merchant_id}: Shopify sent no store opening date "
+                           "(shop.createdAt); cannot plan the history load.")
+    return month_windows(datetime.fromisoformat(created_at), datetime.now(timezone.utc))
 
 
 def extract_and_load_orders(days_back=7):
@@ -907,7 +923,8 @@ def extract_and_load_orders(days_back=7):
     # Normally ONE window: orders changed recently. The first sync of a store
     # replaces it with one window per month of its history (see above).
     windows = [f"updated_at:>='{updated_since}'"]
-    full_history = False
+    full_history = False        # loading the whole history in THIS run
+    history_pending = False     # history needed but read_all_orders missing
     variables = {
         "first": ORDERS_PER_PAGE,
         "after": None,                       # None = start at the first page
@@ -936,13 +953,19 @@ def extract_and_load_orders(days_back=7):
             # and pauses (up to a minute), which some databases cut off.
             conn.commit()
             if full_history:
-                windows = full_history_windows(merchant_id)
-                print(f"[shopify] merchant {merchant_id}: first sync, loading the whole "
-                      f"order history in {len(windows)} monthly window(s).")
+                months = full_history_windows(merchant_id)
+                if months is None:          # permission missing: recent window only
+                    full_history, history_pending = False, True
+                else:
+                    windows = windows + months      # recent window first, then months
+                    print(f"[shopify] merchant {merchant_id}: first sync, loading the recent "
+                          f"window, then the whole order history in {len(months)} monthly "
+                          "window(s).")
 
             for window in windows:
                 variables["query"], variables["after"] = window, None
                 window_orders = 0       # orders seen in this window (test orders too)
+                loaded_before, skipped_before = orders_committed, test_orders_skipped
                 while True:
                     # Retries 429 / 5xx / network errors / THROTTLED; raises if they persist.
                     connection = graphql_request(ORDERS_QUERY, variables, merchant_id).get("orders") or {}
@@ -1107,7 +1130,9 @@ def extract_and_load_orders(days_back=7):
                         print(f"[shopify] WARNING merchant {merchant_id}: window {window!r} "
                               f"returned {window_orders} orders; Shopify may have cut it "
                               "off (docs/todo.md, bulk export).")
-                    print(f"[shopify]   {window or 'all orders'}: {window_orders} order(s)")
+                    print(f"[shopify]   {window or 'all orders'}: "
+                          f"{orders_committed - loaded_before} loaded, "
+                          f"{test_orders_skipped - skipped_before} test order(s) skipped")
 
             if full_history:
                 # Only after EVERY window succeeded: a failure above skips
@@ -1136,7 +1161,9 @@ def extract_and_load_orders(days_back=7):
     print(
         f"[shopify] sync complete for merchant {merchant_id}: {pages_committed} page(s), "
         f"{orders_committed} orders "
-        f"({'whole history' if full_history else f'last {days_back} days'}); "
+        f"(last {days_back} days"
+        f"{' + whole history; an order in two windows counts twice' if full_history else ''}"
+        f"{'; history NOT loaded, read_all_orders missing' if history_pending else ''}); "
         f"{test_orders_skipped} test order(s) skipped."
     )
 

@@ -128,9 +128,24 @@ After launch, each becomes its own `V` file.
   sync loads its whole history month by month and needs `read_all_orders`
   (checked; the sync stops if missing). `dim_merchants.history_loaded_at`
   records when it finished (README, "Full order history"). Follow-ups:
-  - **Public app: ask Shopify for `read_all_orders`** (Partner Dashboard ->
-    app -> API access, with a reason) before launch. Until approved, a
-    real merchant's first sync stops with the missing-permission message.
+  - **Public app: ask Shopify for `read_all_orders`** (Dev Dashboard ->
+    app -> Settings -> Access requests, with a reason) before launch.
+    Until approved, a merchant's sync loads the last 30 days only and
+    warns; the history loads on the first run after approval. The
+    dashboard must then show "history still loading" (below), or the
+    merchant sees 30 days as if it were everything.
+  - **Deploy step for an EXISTING database** (test DB: done 2026-12-06;
+    production: rebuilt 2026-12-06 from `main` before this column existed,
+    so it needs this too):
+    `tables.sql` only creates MISSING tables, so an existing `dim_merchants`
+    does not get the new column by itself. Run once per database:
+    `ALTER TABLE dim_merchants ADD COLUMN IF NOT EXISTS history_loaded_at TIMESTAMPTZ;`
+    Every existing merchant then has NULL, so its next sync loads its whole
+    history (usually wanted: 30-day syncs never loaded older orders). Only
+    for a merchant whose whole history is known to be loaded already, skip
+    that reload: `UPDATE dim_merchants SET history_loaded_at = now() WHERE
+    merchant_id = ...;`. After launch this becomes a numbered migration
+    (`V00x__...sql`, see "Launch day" above).
   - **Very big stores: bulk export.** A month with ~25,000+ orders can be
     cut off by Shopify's deep-paging limit (the sync warns). Shopify's bulk
     operations (`bulkOperationRunQuery`) export everything as one file with
