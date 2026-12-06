@@ -10,7 +10,9 @@ _FakeShopify looks at WHICH query was sent and answers like Shopify would:
   * OrdersChangedSince -> the next page of orders (pages given by the test);
   * OrderLineItems     -> the remaining line items of one big order;
   * RefundLineItems    -> the refunded items of one refund, and its order
-                          adjustments (money refunded without an item).
+                          adjustments (money refunded without an item);
+  * HistoryAccess      -> the app's permissions and the store's opening date
+                          (first sync: whole order history).
 
 What it covers:
 * Customer handling: guest ("customer": null), customer missing, known customer.
@@ -157,10 +159,13 @@ class _FakeShopify:
     refund_adjustments: {refund gid: [(reason, amount), ...]} for RefundLineItems
     more_line_items:  {order gid: [amount, ...]} for OrderLineItems
     all_refunds:      {order gid: [refund, ...]} for OrderRefunds
+    pages_by_query:   {search filter: pages} when windows differ (full history)
+    history_access:   answer to HistoryAccess (scopes, store opening date)
     """
 
     def __init__(self, pages, refund_lines=None, more_line_items=None, all_refunds=None,
-                 shop=None, refund_adjustments=None):
+                 shop=None, refund_adjustments=None, pages_by_query=None,
+                 history_access=None):
         self.pages = pages
         # Answer to StoreSettings (check_store_settings). The default matches
         # the merchant row of tests/test_extract_shopify_db.py.
@@ -171,6 +176,9 @@ class _FakeShopify:
         self.refund_adjustments = refund_adjustments or {}
         self.more_line_items = more_line_items or {}
         self.all_refunds = all_refunds or {}
+        self.pages_by_query = pages_by_query or {}
+        self.history_access = history_access
+        self.history_requests = 0    # HistoryAccess calls
         self.order_requests = []     # variables of every OrdersChangedSince call
         self.refund_list_requests = []   # order gids sent to OrderRefunds
 
@@ -181,13 +189,17 @@ class _FakeShopify:
         if "OrderRefunds" in query:
             self.refund_list_requests.append(variables["id"])
             return _ok({"data": {"order": {"refunds": self.all_refunds[variables["id"]]}}})
+        if "HistoryAccess" in query:
+            self.history_requests += 1
+            return _ok({"data": self.history_access})
         if "OrdersChangedSince" in query:
             self.order_requests.append(dict(variables))
+            pages = self.pages_by_query.get(variables["query"], self.pages)
             index = int(variables["after"] or 0)          # cursor = page number
-            has_next = index + 1 < len(self.pages)
+            has_next = index + 1 < len(pages)
             return _ok({"data": {"orders": {
                 "pageInfo": {"hasNextPage": has_next, "endCursor": str(index + 1) if has_next else None},
-                "nodes": self.pages[index] if self.pages else []}}})
+                "nodes": pages[index] if pages else []}}})
         if "RefundLineItems" in query:
             lines = self.refund_lines.get(variables["id"], [])
             adjustments = self.refund_adjustments.get(variables["id"], [])
@@ -228,6 +240,114 @@ def _run(fake, timezone=TEST_TIMEZONE, conn=None, execute_side_effect=None):
 def _run_sync(orders, timezone=TEST_TIMEZONE, table="fact_orders", **fake_kwargs):
     """One page of `orders`; returns the rows captured for `table`."""
     return _run(_FakeShopify([orders], **fake_kwargs), timezone=timezone)[table]
+
+
+# --- Full order history (first sync of a store) -------------------------------
+# dim_merchants.history_loaded_at NULL = the store's history was never loaded:
+# the sync loads every month since the store opened, then sets the date.
+
+def _history_conn(history_loaded_at):
+    """A mock DB connection whose SELECT history_loaded_at returns the value."""
+    conn = mock.MagicMock()
+    cur = conn.cursor.return_value.__enter__.return_value
+    cur.fetchone.return_value = (history_loaded_at,)
+    return conn, cur
+
+
+def _history_access(opened, scopes=("read_orders", "read_all_orders")):
+    return {"shop": {"createdAt": opened.strftime("%Y-%m-%dT%H:%M:%SZ")},
+            "currentAppInstallation": {"accessScopes": [{"handle": h} for h in scopes]}}
+
+
+def _history_set(cur):
+    """True if the sync ran the UPDATE that marks the history as loaded."""
+    return any("history_loaded_at = now()" in str(c.args[0]) for c in cur.execute.call_args_list)
+
+
+def test_month_windows_dev_store_example():
+    """Store opened 23 Nov, today 5 Dec: November (and earlier), then December."""
+    windows = shopify.month_windows(datetime(2026, 11, 23, 14, 22, tzinfo=timezone.utc),
+                                    datetime(2026, 12, 5, 18, 0, tzinfo=timezone.utc))
+    assert windows == ["created_at:<'2026-12-01T00:00:00Z'",
+                       "created_at:>='2026-12-01T00:00:00Z'"]
+
+
+def test_month_windows_cross_the_new_year_without_gaps():
+    """Dec 2025 -> Feb 2026: 3 windows, each starting where the last ended."""
+    windows = shopify.month_windows(datetime(2025, 12, 10, tzinfo=timezone.utc),
+                                    datetime(2026, 2, 3, tzinfo=timezone.utc))
+    assert windows == ["created_at:<'2026-01-01T00:00:00Z'",
+                       "created_at:>='2026-01-01T00:00:00Z' created_at:<'2026-02-01T00:00:00Z'",
+                       "created_at:>='2026-02-01T00:00:00Z'"]
+
+
+def test_month_windows_same_month_is_one_unfiltered_window():
+    assert shopify.month_windows(datetime(2026, 12, 1, tzinfo=timezone.utc),
+                                 datetime(2026, 12, 5, tzinfo=timezone.utc)) == [""]
+
+
+def test_first_sync_loads_every_month_then_marks_history_loaded():
+    """history_loaded_at NULL: one window per month, every window's orders
+    are loaded, then history_loaded_at is set."""
+    opened = datetime.now(timezone.utc) - timedelta(days=70)    # 3 or 4 months
+    windows = shopify.month_windows(opened, datetime.now(timezone.utc))
+    fake = _FakeShopify(None, history_access=_history_access(opened),
+                        pages_by_query={w: [[_order(800 + i)]] for i, w in enumerate(windows)})
+    conn, cur = _history_conn(None)
+
+    rows = _run(fake, conn=conn)["fact_orders"]
+
+    assert [v["query"] for v in fake.order_requests] == windows
+    assert sorted(r[0] for r in rows) == [800 + i for i in range(len(windows))]
+    assert _history_set(cur)
+
+
+def test_first_sync_without_read_all_orders_stops_before_loading():
+    """Without read_all_orders Shopify would return only 60 days and the load
+    would LOOK complete: stop with a clear message, load nothing."""
+    opened = datetime.now(timezone.utc) - timedelta(days=400)
+    fake = _FakeShopify([[_order(810)]],
+                        history_access=_history_access(opened, scopes=("read_orders",)))
+    conn, cur = _history_conn(None)
+
+    with pytest.raises(RuntimeError, match="read_all_orders"):
+        _run(fake, conn=conn)
+    assert fake.order_requests == []
+    assert not _history_set(cur)
+
+
+def test_later_syncs_load_only_recent_changes():
+    """history_loaded_at set: the usual single updated_at window, no
+    permission check, and the date is not touched."""
+    fake = _FakeShopify([[_order(820)]])
+    conn, cur = _history_conn(datetime(2026, 12, 1, tzinfo=timezone.utc))
+
+    _run(fake, conn=conn)
+
+    assert fake.history_requests == 0
+    assert len(fake.order_requests) == 1
+    assert fake.order_requests[0]["query"].startswith("updated_at:>=")
+    assert not _history_set(cur)
+
+
+def test_failed_history_load_does_not_mark_it_loaded():
+    """A window fails (Shopify error): the date stays NULL, so the next run
+    loads the history again (safe, every write is an upsert)."""
+    opened = datetime.now(timezone.utc) - timedelta(days=70)
+    windows = shopify.month_windows(opened, datetime.now(timezone.utc))
+    fake = _FakeShopify(None, history_access=_history_access(opened),
+                        pages_by_query={windows[0]: [[_order(830)]]})
+    conn, cur = _history_conn(None)
+
+    def failing_second_window(url, headers=None, json=None, timeout=None):
+        """Shopify answers the first month, then a GraphQL error (not retried)."""
+        if "OrdersChangedSince" in json["query"] and json["variables"]["query"] != windows[0]:
+            return _ok({"errors": [{"message": "Internal error"}]})
+        return fake(url, headers=headers, json=json, timeout=timeout)
+
+    with pytest.raises(shopify.ShopifyGraphQLError):
+        _run(failing_second_window, conn=conn)
+    assert not _history_set(cur)
 
 
 # --- Test orders ---------------------------------------------------------------
