@@ -148,10 +148,17 @@ After launch, each becomes its own `V` file.
     that reload: `UPDATE dim_merchants SET history_loaded_at = now() WHERE
     merchant_id = ...;`. After launch this becomes a numbered migration
     (`V00x__...sql`, see "Launch day" above).
-  - **Very big stores: bulk export.** A month with ~25,000+ orders can be
-    cut off by Shopify's deep-paging limit (the sync warns). Shopify's bulk
-    operations (`bulkOperationRunQuery`) export everything as one file with
-    no paging; use them for such stores, or split months into weeks.
+  - **Resume point for the history load.** A failure in a late month
+    makes the next run start again from the first month (every finished
+    month is loaded again; correct thanks to upserts, but slow and costly
+    for a store with years of orders). Store the last finished window
+    (e.g. in the planned `sync_state` table, see "Sync state and run log")
+    and continue from there.
+  - **Very big stores: bulk export.** A month with 25,000+ orders is
+    already split into day windows (done 2026-12-06); only a single DAY
+    with 25,000+ orders keeps the history pending (the sync warns).
+    Shopify's bulk operations (`bulkOperationRunQuery`) export everything
+    as one file with no paging; use them for such stores.
   - **Dashboard:** show "history still loading" while `history_loaded_at`
     is NULL.
   - **Dev store (2026-12-06):** without `read_all_orders` the sync stopped

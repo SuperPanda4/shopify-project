@@ -206,8 +206,9 @@ ALL_REFUNDS_PER_ORDER = 250
 # Every ...Set field holds shopMoney (shop currency) and presentmentMoney (the
 # buyer's currency). We always read shopMoney, as REST's plain fields did.
 ORDERS_QUERY = """
-query OrdersChangedSince($first: Int!, $after: String, $query: String!, $lineItemsFirst: Int!) {
-  orders(first: $first, after: $after, query: $query, sortKey: UPDATED_AT) {
+query OrdersChangedSince($first: Int!, $after: String, $query: String!, $lineItemsFirst: Int!,
+                         $sortKey: OrderSortKeys = UPDATED_AT) {
+  orders(first: $first, after: $after, query: $query, sortKey: $sortKey) {
     pageInfo { hasNextPage endCursor }
     nodes {
       id
@@ -828,9 +829,22 @@ def order_record(order: dict, merchant_id: int, tz_name: str) -> tuple:
 #     created_at:>='2024-04-01' created_at:<'2024-05-01'
 #     ...
 #     created_at:>='2026-12-01'                       (December, up to now)
-# Why months, not one big list: Shopify stops paging very deep result lists
-# (about 25,000 results), and a failure then costs at most one month (pages
-# already committed stay; re-running is safe, every write is an upsert).
+# Why months, not one big list: Shopify pages through at most 25,000 objects
+# per search ("Shopify limits pagination of arrays of objects to 25,000
+# objects", https://shopify.dev/docs/api/usage/pagination-graphql), and a
+# failure then costs at most one month (pages already committed stay;
+# re-running is safe, every write is an upsert).
+# A month that still reaches 25,000 orders (e.g. a huge Black Friday) may
+# have been cut off, so it is split into DAY windows, loaded right after it:
+#   created_at:>='2025-11-01' created_at:<'2025-12-01'  -> 40,000, cut off
+#   -> created_at:>='2025-11-01' created_at:<'2025-11-02', ... (30 windows)
+# Only a single DAY with 25,000+ orders keeps the history pending (such a
+# store needs Shopify's bulk export, docs/todo.md). The recent window never
+# counts: it is the daily freshness load, not part of the history.
+# Filter syntax (date in quotes, :>= / :<): https://shopify.dev/docs/api/usage/search-syntax
+# History windows are sorted by CREATED_AT to match their created_at filter:
+# Shopify warns a range search on another field than the sort key "might
+# timeout or return an error" on large stores (same page).
 # The first window has no lower bound and the last no upper bound, so an
 # order created before the opening date (imported) or during the run is not
 # missed. Boundaries are UTC midnights: the windows only need to touch each
@@ -857,10 +871,64 @@ query HistoryAccess {
 }
 """
 FULL_HISTORY_SCOPE = "read_all_orders"
-# A month that returns this many orders may have been cut off by Shopify's
-# deep-paging limit: warn (such a store needs smaller windows or Shopify's
-# bulk export, docs/todo.md).
+# A window that returns this many orders may have been cut off by Shopify's
+# paging limit: a month is then split into days, a day keeps the history
+# pending (see above).
 MAX_ORDERS_PER_WINDOW = 25_000
+DAY = timedelta(days=1)
+
+
+def _created_filter(start, end) -> str:
+    """Search filter for orders created in [start, end); None = open side."""
+    parts = []
+    if start is not None:
+        parts.append(f"created_at:>='{start.strftime('%Y-%m-%dT%H:%M:%SZ')}'")
+    if end is not None:
+        parts.append(f"created_at:<'{end.strftime('%Y-%m-%dT%H:%M:%SZ')}'")
+    return " ".join(parts)
+
+
+def _filter_bounds(window: str):
+    """(start, end) of a filter built by _created_filter / month_windows."""
+    def find(op):
+        marker = f"created_at:{op}'"
+        if marker not in window:
+            return None
+        value = window.split(marker, 1)[1].split("'", 1)[0]
+        return datetime.fromisoformat(value)
+    return find(">="), find("<")
+
+
+def day_windows(window: str, now: datetime) -> list:
+    """Split a month window into one window per day, without gaps.
+
+    Example: "created_at:>='2025-11-01T00:00:00Z' created_at:<'2025-12-01T00:00:00Z'"
+      -> 30 windows, 1 Nov to 30 Nov.
+    An open side stays open: the first month window ("everything before
+    1 Dec") becomes "before 1 Nov" + one window per November day; the last
+    one ("from 1 Dec on") ends with an open "from today on" window.
+    """
+    now = now.astimezone(timezone.utc)
+    start, end = _filter_bounds(window)
+    if start is None:   # month = the one before `end` (or this month)
+        ref = (end - DAY) if end is not None else now
+        first = datetime(ref.year, ref.month, 1, tzinfo=timezone.utc)
+    else:
+        first = start
+    last = end if end is not None else datetime(now.year, now.month, now.day,
+                                                 tzinfo=timezone.utc) + DAY
+    edges = []
+    day = first
+    while day < last:
+        edges.append(day)
+        day += DAY
+    edges.append(last)
+    pairs = list(zip(edges, edges[1:]))
+    if start is None:
+        pairs.insert(0, (None, first))          # everything before that month
+    if end is None:
+        pairs[-1] = (pairs[-1][0], None)        # today and anything after
+    return [_created_filter(a, b) for a, b in pairs]
 
 
 def month_windows(opened: datetime, now: datetime) -> list:
@@ -941,6 +1009,7 @@ def extract_and_load_orders(days_back=7):
     # committed before the failing one stay in the database.
     pages_committed = 0
     orders_committed = 0
+    orders_seen = set()         # distinct order ids loaded (a window can repeat one)
     test_orders_skipped = 0     # test orders seen and left out (see TEST ORDERS)
     try:
         with conn.cursor() as cur:
@@ -958,10 +1027,16 @@ def extract_and_load_orders(days_back=7):
             conn.commit()
             # `windows` starts with the recent window only. When the history is
             # needed, the months are planned AFTER it has loaded and appended
-            # to the list (a Python for loop also walks items appended while
-            # it runs). So today's orders are loaded even if planning fails.
-            for window in windows:
+            # to the list; a cut-off month gets its days inserted right after
+            # it. So today's orders are loaded even if planning fails.
+            kinds = {windows[0]: "recent"}     # "recent" / "month" / "day"
+            position = 0
+            while position < len(windows):
+                window = windows[position]
+                position += 1
                 variables["query"], variables["after"] = window, None
+                # Sort by the field the window filters on (see above).
+                variables["sortKey"] = "UPDATED_AT" if kinds[window] == "recent" else "CREATED_AT"
                 window_orders = 0       # orders seen in this window (test orders too)
                 loaded_before, skipped_before = orders_committed, test_orders_skipped
                 while True:
@@ -1115,6 +1190,7 @@ def extract_and_load_orders(days_back=7):
                     conn.commit()
                     pages_committed += 1
                     orders_committed += len(order_records)
+                    orders_seen.update(record[0] for record in order_records)
 
                     # Next page: GraphQL hands back a bookmark (endCursor) for where
                     # this page ended; sending it as "after" gets the next one.
@@ -1124,14 +1200,23 @@ def extract_and_load_orders(days_back=7):
                     variables["after"] = info["endCursor"]
 
                 if history_needed:
-                    if window_orders >= MAX_ORDERS_PER_WINDOW:
-                        # Shopify may have stopped paging: this window can be
-                        # incomplete, so the history must NOT be marked loaded.
+                    if window_orders >= MAX_ORDERS_PER_WINDOW and kinds[window] == "month":
+                        # Shopify may have stopped paging: load the month again,
+                        # one day at a time, right after this window.
+                        days = day_windows(window, datetime.now(timezone.utc))
+                        windows[position:position] = days
+                        kinds.update({d: "day" for d in days})
+                        print(f"[shopify] merchant {merchant_id}: window {window!r} returned "
+                              f"{window_orders} orders (Shopify's limit); loading it again "
+                              f"in {len(days)} day window(s).")
+                    elif window_orders >= MAX_ORDERS_PER_WINDOW and kinds[window] == "day":
+                        # Even one day is too big: the history may be incomplete,
+                        # so it must NOT be marked loaded.
                         history_truncated = True
-                        print(f"[shopify] WARNING merchant {merchant_id}: window {window!r} "
-                              f"returned {window_orders} orders; Shopify may have cut it "
-                              "off, so the history is NOT marked as loaded (docs/todo.md, "
-                              "bulk export).")
+                        print(f"[shopify] WARNING merchant {merchant_id}: day window "
+                              f"{window!r} returned {window_orders} orders; Shopify may "
+                              "have cut it off, so the history is NOT marked as loaded "
+                              "(docs/todo.md, bulk export).")
                     print(f"[shopify]   {window or 'all orders'}: "
                           f"{orders_committed - loaded_before} loaded, "
                           f"{test_orders_skipped - skipped_before} test order(s) skipped")
@@ -1152,6 +1237,7 @@ def extract_and_load_orders(days_back=7):
                     else:
                         full_history = True
                         windows.extend(months)
+                        kinds.update({m: "month" for m in months})
                         print(f"[shopify] merchant {merchant_id}: first sync, loading the "
                               f"whole order history in {len(months)} monthly window(s).")
 
@@ -1182,9 +1268,9 @@ def extract_and_load_orders(days_back=7):
 
     print(
         f"[shopify] sync complete for merchant {merchant_id}: {pages_committed} page(s), "
-        f"{orders_committed} orders "
+        f"{len(orders_seen)} orders "
         f"(last {days_back} days"
-        f"{' + whole history; an order in two windows counts twice' if full_history else ''}"
+        f"{' + whole history' if full_history else ''}"
         f"{'; history NOT loaded, see warning above' if history_pending else ''}"
         f"{'; history possibly cut off, NOT marked loaded' if history_truncated else ''}); "
         f"{test_orders_skipped} test order(s) skipped."

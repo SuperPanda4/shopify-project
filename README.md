@@ -384,10 +384,14 @@ instead. "First" means `dim_merchants.history_loaded_at` is empty (NULL).
 - It first loads the usual "changed in the last 30 days" window, so
   today's orders never wait for the history (an old month that keeps
   failing cannot freeze the daily numbers).
-- Then it loads one calendar month at a time (`created_at` windows). Shopify
-  stops paging very deep lists (about 25,000 results), and a failure costs
-  at most one month. A month that reaches that size may be incomplete, so
-  the history is then NOT marked as loaded (a warning says so). Example: a store opened 2024-03-10 synced on
+- Then it loads one calendar month at a time (`created_at` windows, sorted
+  by creation date). Shopify pages through at most 25,000 objects per
+  search ([pagination limits](https://shopify.dev/docs/api/usage/pagination-graphql)),
+  and a failure costs at most one month. A month that reaches 25,000
+  orders may be cut off, so it is loaded again **one day at a time**
+  (e.g. a 40,000-order November becomes 30 day searches of ~1,300). Only a
+  single day with 25,000+ orders keeps the history pending (a warning says
+  so; such a store needs Shopify's bulk export). Example: a store opened 2024-03-10 synced on
   2026-12-05 -> 34 windows, from "March 2024 and earlier" to "December 2026".
 - Each order arrives with its current refunds, so old refunds load too.
 - When every month has loaded, `history_loaded_at` gets the time, and later
