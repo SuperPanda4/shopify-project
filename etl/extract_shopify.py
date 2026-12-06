@@ -659,6 +659,13 @@ def refund_records(order: dict, merchant_id: int, tz_name: str) -> list:
                   f"{REFUND_ADJUSTMENTS} are counted.")
         amount -= sum((money(a.get("amountSet")) for a in adjustments
                        if a.get("reason") in REFUND_MONEY_REASONS), Decimal("0.00"))
+        if amount < 0:
+            # A refund gives money back, so below 0 means our sign rule for
+            # adjustments is wrong for this case (not seen on a real store
+            # yet, docs/todo.md). Kept as Shopify's numbers say, but loud.
+            print(f"[shopify] WARNING merchant {merchant_id} refund "
+                  f"{refund.get('legacyResourceId')}: refund amount {amount} is below 0; "
+                  "check its order adjustments (docs/todo.md, Refund detail).")
         records.append((
             int(refund["legacyResourceId"]),
             merchant_id,

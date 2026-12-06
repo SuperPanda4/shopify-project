@@ -286,11 +286,18 @@ After launch, each becomes its own `V` file.
   (restocking fee, return shipping fee), which `refund_amount` excludes
   today. Refunds by typed amount (`REFUND_DISCREPANCY`) are included since
   2026-12-05. Refunds of that kind loaded BEFORE that fix are stored as
-  0.00 and are corrected only when their order is synced again: for an
-  existing merchant, reload its history once (with the full-history sync:
-  set `dim_merchants.history_loaded_at` back to NULL; the next run reloads
-  every month). Not checked on a real store yet: items picked AND a SMALLER
-  amount typed (we expect a positive adjustment, subtracted).
+  0.00 and are corrected only when their order is synced again. Today:
+  run a one-off sync for that merchant with a large window, e.g.
+  `extract_and_load_orders(days_back=365)`. The full-history sync
+  (planned) will make a whole reload possible later.
+  Not checked on a real store yet:
+  - items picked AND a SMALLER amount typed (we expect a positive
+    adjustment, subtracted; the sync warns if a refund comes out below 0);
+  - a typed amount on a store with TAX, above all one whose prices are
+    shown before tax (e.g. US): an adjustment keeps its tax apart
+    (`taxAmountSet`), while refunded items follow the store's tax
+    setting, so `refund_amount` could be off by that tax. The dev store
+    has no tax.
 - [ ] **Product soft delete.** Add `dim_products.deleted_at` (or
   `is_active`) so products removed in Shopify are marked instead of deleted
   (rules.md §1 forbids hard deletes in production).

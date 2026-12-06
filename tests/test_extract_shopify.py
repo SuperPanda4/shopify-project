@@ -408,6 +408,17 @@ def test_refund_with_items_and_smaller_typed_amount_subtracts():
     assert refund[REF_AMOUNT] == Decimal("40.00")
 
 
+def test_refund_below_zero_is_loaded_with_a_warning(capsys):
+    """Should Shopify ever send a sign we did not expect, the refund comes
+    out below 0: it is loaded as computed, but the log says so."""
+    order = _order(37, refunds=[_refund(514, "2026-12-05T10:00:00Z")])
+    [refund] = _run_sync([order], table="fact_refunds",
+                         refund_adjustments={"gid://shopify/Refund/514": [
+                             ("REFUND_DISCREPANCY", "15.00")]})
+    assert refund[REF_AMOUNT] == Decimal("-15.00")
+    assert "below 0" in capsys.readouterr().out
+
+
 def test_shipping_refund_adjustment_is_not_merchandise():
     """A refunded shipping fee is not a return of goods: Shopify reports it
     under shipping, so refund_amount (merchandise) leaves it out."""
