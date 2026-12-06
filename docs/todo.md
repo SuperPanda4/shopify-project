@@ -282,8 +282,22 @@ After launch, each becomes its own `V` file.
   instead.
 - [ ] **Refund detail.** Add `fact_refund_items` (which line items, quantity
   and amount each refund covered, for product-level return rates). Also
-  capture shipping refunds and order adjustments, which `refund_amount`
-  excludes today.
+  capture shipping refunds and the other order adjustment reasons
+  (restocking fee, return shipping fee), which `refund_amount` excludes
+  today. Refunds by typed amount (`REFUND_DISCREPANCY`) are included since
+  2026-12-05. Refunds of that kind loaded BEFORE that fix are stored as
+  0.00 and are corrected only when their order is synced again. Today:
+  run a one-off sync for that merchant with a large window, e.g.
+  `extract_and_load_orders(days_back=365)`. The full-history sync
+  (planned) will make a whole reload possible later.
+  Not checked on a real store yet:
+  - items picked AND a SMALLER amount typed (we expect a positive
+    adjustment, subtracted; the sync warns if a refund comes out below 0);
+  - a typed amount on a store with TAX, above all one whose prices are
+    shown before tax (e.g. US): an adjustment keeps its tax apart
+    (`taxAmountSet`), while refunded items follow the store's tax
+    setting, so `refund_amount` could be off by that tax. The dev store
+    has no tax.
 - [ ] **Product soft delete.** Add `dim_products.deleted_at` (or
   `is_active`) so products removed in Shopify are marked instead of deleted
   (rules.md §1 forbids hard deletes in production).
@@ -441,13 +455,37 @@ decided yet. Discuss before starting the items below.
 
 ## 📊 Reporting: refunds across months and monthly statistics
 
-- [ ] **Refund cohort view.** `view_daily_summary` counts a refund on the day
-  it happened (an order on 28.11 refunded on 04.12 reduces December), which
-  matches Shopify's own reports and keeps closed months stable. Add a second
-  `R__` view grouped by the **order's** date (join `fact_refunds` to
-  `fact_orders`, group by `fact_orders.order_date`) to answer "what share of
-  November's orders were refunded". Label it "as of today" on the dashboard:
-  its past months keep changing as late refunds arrive.
+- [ ] **Refund and month-over-month KPIs (idea 2026-12-05).** Why: today a
+  refund counts on the day it happened (matches Shopify, keeps closed months
+  stable). Dev store example: 29 Nov net sales +3,086.81, then two refunds of
+  those orders on 5 Dec make December -1,406.91, so the merchant thinks
+  "December is losing money" while December had no bad sales. Keep the
+  current numbers; ADD these next to them:
+  1. **Where this month's refunds come from** (easy). Split a month's
+     refunds into "for this month's orders" and "for earlier months'
+     orders" (join `fact_refunds` to `fact_orders`, compare the months of
+     `refund_date` and `order_date`). Example: "December refunds 1,406.91,
+     100% for earlier orders."
+  2. **Each month's sales after their later refunds** (refund cohort view).
+     A second `R__` view grouped by the ORDER's month: net sales minus every
+     refund those orders ever got. Example: "November orders: sold 3,086.81,
+     refunded later 1,406.91, really earned 1,679.90." Label it "after
+     refunds so far": past months keep changing as late refunds arrive.
+  3. **Share of sales lost to refunds** (easy). Refunds / (gross sales -
+     discounts), per ORDER month (from 2) so it is a true quality signal.
+     Example: November 1,406.91 / 4,466.81 = 31%. Per refund month it mixes
+     old and new orders and can scare for no reason.
+  4. **Better or worse than last month** (easy, once months exist). For
+     each monthly figure (net sales, orders, refunds, MER, AOV), the change
+     vs the previous month, in amount and %: "net sales +12% vs November".
+     Ratios are recomputed from monthly sums first (see "Monthly
+     statistics" below), then compared. Show "n/a" when last month is 0,
+     and maybe also vs the same month last year (seasonality: December vs
+     November is always up for most shops).
+  Later, with product costs (see "Product and shipping costs: plan"): the
+  REAL loss of a refund depends on whether the goods came back.
+  `refundLineItems.restockType` tells it: Olga's board was restocked (small
+  loss), Kate kept hers (loss = full product cost). Needs COGS first.
 - [ ] **Monthly statistics: three aggregation rules.** Monthly figures are
   built from the daily, shop-local data with `date_trunc('month', ...)`:
   1. **Sums roll up.** Net sales, ad spend, orders and refunds can be summed
@@ -492,9 +530,17 @@ decided yet. Discuss before starting the items below.
     report LAGS after refunds: 0 at first, the first refund after ~45 min,
     both by 2026-12-02. So a DIFF on refunds right after a refund is not a
     bug: run the script again later.
-  - Still to cover: a refund in a LATER month, the refund reason (`note`),
-    shipping, tax. Refund method (original payment / store credit) is not
-    stored: it does not change any number we show; add it only if a
+  - 5 Dec: refund of a 29 Nov order (#1014, 749.95) lands on 5 Dec, 29 Nov
+    unchanged, Shopify's report updated at once. It found a bug: the
+    merchant typed the amount instead of picking the item, so Shopify sent
+    no refunded items, only an order adjustment `REFUND_DISCREPANCY`
+    (-749.95), and we stored 0.00. Fixed: those adjustments count too; all
+    numbers OK after a re-sync.
+  - 5 Dec: item refund of Olga's discounted order (656.96 = 729.95 minus
+    the 72.99 discount) with the reason "Broken product": amount, day and
+    `note` all right, Shopify's report matched ~5 min later.
+  - Still to cover: shipping, tax. Refund method (original payment / store
+    credit) is not stored: it does not change any number we show; add it only if a
     "store credit outstanding" figure is ever wanted.
 - [ ] **Automate the comparison with Shopify's report.** Two steps (today the tests run on every PR only, not nightly):
   1. **Nightly job (first):** a scheduled GitHub Actions workflow runs the

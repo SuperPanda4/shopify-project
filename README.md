@@ -345,7 +345,11 @@ all 45 are added up.
 up to `MAX_REFUNDS_PER_ORDER`, with a warning if an order reaches it). The
 refunded amount needs each refund's own list of refunded items, so the sync
 asks once per refund (query `RefundLineItems`) and adds up their
-`subtotalSet` (after discounts, without tax). Each refund becomes one
+`subtotalSet` (after discounts, without tax). A merchant can also refund by
+typing an amount instead of picking items: Shopify then sends no items, only
+an "order adjustment" (`REFUND_DISCREPANCY`, e.g. -749.95), which the sync
+adds too, as Shopify's own report does. Refunded shipping is left out (it is
+not goods). Each refund becomes one
 `fact_refunds` row, dated on the day the money went back (shop timezone),
 so a March refund of a January order lowers March, not January.
 

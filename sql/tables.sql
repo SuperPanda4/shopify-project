@@ -185,11 +185,11 @@ CREATE TABLE IF NOT EXISTS fact_ad_spend_daily (
 --    a refund issued in March for a January order must reduce MARCH, not
 --    silently rewrite January's already-reported net sales. Multiple partial
 --    refunds also each keep their own date and reason.
---    refund_amount = merchandise value refunded (Shopify GraphQL: sum of
+--    refund_amount = merchandise money refunded (Shopify GraphQL: sum of
 --    refundLineItems[].subtotalSet.shopMoney, after discounts, excluding
---    tax). This is
---    the amount net sales subtracts. Shipping refunds and manual order
---    adjustments are not included yet (see docs/todo.md).
+--    tax, plus money refunded by typed amount: REFUND_DISCREPANCY order
+--    adjustments). This is the amount net sales subtracts. Shipping refunds
+--    and other adjustment reasons are not included (see docs/todo.md).
 CREATE TABLE IF NOT EXISTS fact_refunds (
     refund_id           BIGINT NOT NULL,
     merchant_id         BIGINT NOT NULL REFERENCES dim_merchants(merchant_id) ON DELETE CASCADE,
