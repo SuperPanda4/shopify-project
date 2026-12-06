@@ -325,15 +325,55 @@ def test_first_sync_without_read_all_orders_keeps_the_daily_sync(capsys):
     assert "read_all_orders" in out and "NOT loaded" in out
 
 
-def test_missing_store_opening_date_gives_a_clear_error():
-    """No shop.createdAt: a message naming the merchant, not a bare KeyError."""
+def test_missing_store_opening_date_postpones_the_history(capsys):
+    """No shop.createdAt: a clear warning naming the merchant (not a bare
+    KeyError), today's orders still load, the history stays pending."""
     fake = _FakeShopify([[_order(811)]], history_access={
         "shop": {}, "currentAppInstallation": {"accessScopes": [{"handle": "read_all_orders"}]}})
     conn, cur = _history_conn(None)
 
-    with pytest.raises(RuntimeError, match="opening date"):
-        _run(fake, conn=conn)
+    rows = _run(fake, conn=conn)["fact_orders"]
+
+    assert [r[0] for r in rows] == [811]
     assert not _history_set(cur)
+    out = capsys.readouterr().out
+    assert "opening date" in out and "merchant" in out
+
+
+def test_failed_permission_check_still_loads_todays_orders(capsys):
+    """The permission check itself fails (a Shopify error): the recent window
+    was already loaded before it, and the history stays pending."""
+    fake = _FakeShopify([[_order(812)]])
+
+    def failing_history_check(url, headers=None, json=None, timeout=None):
+        if "HistoryAccess" in json["query"]:
+            return _ok({"errors": [{"message": "Internal error"}]})
+        return fake(url, headers=headers, json=json, timeout=timeout)
+
+    conn, cur = _history_conn(None)
+    rows = _run(failing_history_check, conn=conn)["fact_orders"]
+
+    assert [r[0] for r in rows] == [812]
+    assert not _history_set(cur)
+    assert "stays pending" in capsys.readouterr().out
+
+
+def test_cut_off_month_does_not_mark_history_loaded(capsys):
+    """A month returns as many orders as Shopify's deep-paging limit: it may
+    be incomplete, so history_loaded_at stays NULL (a warning says why)."""
+    opened = datetime.now(timezone.utc) - timedelta(days=70)
+    windows = shopify.month_windows(opened, datetime.now(timezone.utc))
+    fake = _FakeShopify([[_order(839)]], history_access=_history_access(opened),
+                        pages_by_query={w: [[_order(840 + i), _order(860 + i)]]
+                                        for i, w in enumerate(windows)})
+    conn, cur = _history_conn(None)
+
+    # Limit lowered to 2 for the test (really ~25,000): every month hits it.
+    with mock.patch.object(shopify, "MAX_ORDERS_PER_WINDOW", 2):
+        _run(fake, conn=conn)
+
+    assert not _history_set(cur)
+    assert "NOT marked as loaded" in capsys.readouterr().out
 
 
 def test_later_syncs_load_only_recent_changes():

@@ -125,8 +125,10 @@ After launch, each becomes its own `V` file.
     and network errors (`shopify_get`, honoring `Retry-After`).
   (Connections are now closed in `try/finally`, with rollback on failure.)
 - [x] **Shopify 60-day order limit.** Done 2026-12-05: a store's first
-  sync loads its whole history month by month and needs `read_all_orders`
-  (checked; the sync stops if missing). `dim_merchants.history_loaded_at`
+  sync loads the recent window, then its whole history month by month. It
+  needs `read_all_orders` (checked; if missing, only the recent window
+  loads and the history stays pending). A month that may have been cut off
+  by Shopify's paging limit also keeps the history pending. `dim_merchants.history_loaded_at`
   records when it finished (README, "Full order history"). Follow-ups:
   - **Public app: ask Shopify for `read_all_orders`** (Dev Dashboard ->
     app -> Settings -> Access requests, with a reason) before launch.

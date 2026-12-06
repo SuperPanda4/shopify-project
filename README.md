@@ -386,7 +386,8 @@ instead. "First" means `dim_merchants.history_loaded_at` is empty (NULL).
   failing cannot freeze the daily numbers).
 - Then it loads one calendar month at a time (`created_at` windows). Shopify
   stops paging very deep lists (about 25,000 results), and a failure costs
-  at most one month. Example: a store opened 2024-03-10 synced on
+  at most one month. A month that reaches that size may be incomplete, so
+  the history is then NOT marked as loaded (a warning says so). Example: a store opened 2024-03-10 synced on
   2026-12-05 -> 34 windows, from "March 2024 and earlier" to "December 2026".
 - Each order arrives with its current refunds, so old refunds load too.
 - When every month has loaded, `history_loaded_at` gets the time, and later
@@ -394,10 +395,10 @@ instead. "First" means `dim_merchants.history_loaded_at` is empty (NULL).
   empty and the next run loads the history again (safe: every write is an
   upsert).
 - It needs the **`read_all_orders`** permission. Without it Shopify quietly
-  returns only the last 60 days, and the load would look complete. The sync
-  checks the app's permissions first. If it is missing, it loads the
-  30-day window only, prints a warning, and leaves `history_loaded_at`
-  empty, so the daily sync keeps working and the history loads on the
+  returns only the last 60 days, and the load would look complete. After
+  the 30-day window, the sync checks the app's permissions. If it is
+  missing (or the check fails), it loads nothing more, prints a warning,
+  and leaves `history_loaded_at` empty, so the daily sync keeps working and the history loads on the
   first run after the permission is granted. On a dev store: add it to the
   app's access scopes in the Dev Dashboard, release a new version, then
   approve it on the store (Dev Dashboard -> Install app -> Update). A
