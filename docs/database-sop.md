@@ -197,7 +197,23 @@ same script, in the right order.
 ### 4a. Pre-launch (now): edit `tables.sql` and recreate
 
 `CREATE TABLE IF NOT EXISTS` **never changes an existing table**. Editing a
-column in `tables.sql` does nothing on its own. The table must be recreated.
+column in `tables.sql` does nothing on its own.
+
+**Adding a new nullable column (no data lost): use `ALTER`, not a
+recreate.** Add the column to the `CREATE TABLE`, and right after it an
+idempotent line, so the runner adds it on databases that already have the
+table:
+
+```sql
+ALTER TABLE dim_merchants ADD COLUMN IF NOT EXISTS history_loaded_at TIMESTAMPTZ;
+```
+
+`IF NOT EXISTS` makes it do nothing where the column is already there, and
+it deletes nothing. Example: `history_loaded_at` (2026-12-09). After launch
+the same line goes into a numbered `V` file instead (§4b).
+
+**Any other change** (renaming or retyping a column, a new `NOT NULL`
+column, new constraints): the table must be recreated, as follows.
 
 1. Edit `sql/tables.sql`. The seed script has no copy of the DDL any more. It
    calls the runner, so there is nothing else to keep in sync.

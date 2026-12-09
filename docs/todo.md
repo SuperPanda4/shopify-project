@@ -136,18 +136,16 @@ After launch, each becomes its own `V` file.
     warns; the history loads on the first run after approval. The
     dashboard must then show "history still loading" (below), or the
     merchant sees 30 days as if it were everything.
-  - **Deploy step for an EXISTING database** (test DB: done 2026-12-06;
-    production: rebuilt 2026-12-06 from `main` before this column existed,
-    so it needs this too):
-    `tables.sql` only creates MISSING tables, so an existing `dim_merchants`
-    does not get the new column by itself. Run once per database:
-    `ALTER TABLE dim_merchants ADD COLUMN IF NOT EXISTS history_loaded_at TIMESTAMPTZ;`
-    Every existing merchant then has NULL, so its next sync loads its whole
-    history (usually wanted: 30-day syncs never loaded older orders). Only
-    for a merchant whose whole history is known to be loaded already, skip
-    that reload: `UPDATE dim_merchants SET history_loaded_at = now() WHERE
-    merchant_id = ...;`. After launch this becomes a numbered migration
-    (`V00x__...sql`, see "Launch day" above).
+  - **Existing databases get the column automatically.** `tables.sql`
+    has an idempotent `ALTER TABLE dim_merchants ADD COLUMN IF NOT EXISTS
+    history_loaded_at TIMESTAMPTZ;` right after the table, so
+    `scripts/migrate.py` adds it wherever it is missing (test DB and
+    production already have it, added by hand 2026-12-06). Every existing
+    merchant then has NULL, so its next sync loads its whole history
+    (usually wanted: 30-day syncs never loaded older orders). Only for a
+    merchant whose whole history is known to be loaded already, skip that
+    reload: `UPDATE dim_merchants SET history_loaded_at = now() WHERE
+    merchant_id = ...;`.
   - **Resume point for the history load.** A failure in a late month
     makes the next run start again from the first month (every finished
     month is loaded again; correct thanks to upserts, but slow and costly

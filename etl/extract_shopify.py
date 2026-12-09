@@ -991,7 +991,10 @@ def extract_and_load_orders(days_back=7):
     updated_since = (datetime.now(timezone.utc) - timedelta(days=days_back)).strftime("%Y-%m-%dT%H:%M:%SZ")
     # Normally ONE window: orders changed recently. The first sync of a store
     # replaces it with one window per month of its history (see above).
-    windows = [f"updated_at:>='{updated_since}'"]
+    # Each entry: (search filter, kind). kind = "recent" / "month" / "day";
+    # kept next to its filter because two windows can have the same text
+    # (on the 1st of a month the last month window and its last day window).
+    windows = [(f"updated_at:>='{updated_since}'", "recent")]
     history_needed = False      # history_loaded_at is NULL (read from the DB)
     history_planned = False     # months planned (after the recent window)
     full_history = False        # loading the whole history in THIS run
@@ -1000,7 +1003,7 @@ def extract_and_load_orders(days_back=7):
     variables = {
         "first": ORDERS_PER_PAGE,
         "after": None,                       # None = start at the first page
-        "query": windows[0],
+        "query": windows[0][0],
         "lineItemsFirst": LINE_ITEMS_PER_ORDER,
     }
 
@@ -1010,6 +1013,8 @@ def extract_and_load_orders(days_back=7):
     pages_committed = 0
     orders_committed = 0
     orders_seen = set()         # distinct order ids loaded (a window can repeat one)
+    months_done = months_total = 0      # progress of the history load
+    history_started = 0.0
     test_orders_skipped = 0     # test orders seen and left out (see TEST ORDERS)
     try:
         with conn.cursor() as cur:
@@ -1029,14 +1034,13 @@ def extract_and_load_orders(days_back=7):
             # needed, the months are planned AFTER it has loaded and appended
             # to the list; a cut-off month gets its days inserted right after
             # it. So today's orders are loaded even if planning fails.
-            kinds = {windows[0]: "recent"}     # "recent" / "month" / "day"
             position = 0
             while position < len(windows):
-                window = windows[position]
+                window, kind = windows[position]
                 position += 1
                 variables["query"], variables["after"] = window, None
                 # Sort by the field the window filters on (see above).
-                variables["sortKey"] = "UPDATED_AT" if kinds[window] == "recent" else "CREATED_AT"
+                variables["sortKey"] = "UPDATED_AT" if kind == "recent" else "CREATED_AT"
                 window_orders = 0       # orders seen in this window (test orders too)
                 loaded_before, skipped_before = orders_committed, test_orders_skipped
                 while True:
@@ -1200,16 +1204,15 @@ def extract_and_load_orders(days_back=7):
                     variables["after"] = info["endCursor"]
 
                 if history_needed:
-                    if window_orders >= MAX_ORDERS_PER_WINDOW and kinds[window] == "month":
+                    if window_orders >= MAX_ORDERS_PER_WINDOW and kind == "month":
                         # Shopify may have stopped paging: load the month again,
                         # one day at a time, right after this window.
                         days = day_windows(window, datetime.now(timezone.utc))
-                        windows[position:position] = days
-                        kinds.update({d: "day" for d in days})
+                        windows[position:position] = [(d, "day") for d in days]
                         print(f"[shopify] merchant {merchant_id}: window {window!r} returned "
                               f"{window_orders} orders (Shopify's limit); loading it again "
                               f"in {len(days)} day window(s).")
-                    elif window_orders >= MAX_ORDERS_PER_WINDOW and kinds[window] == "day":
+                    elif window_orders >= MAX_ORDERS_PER_WINDOW and kind == "day":
                         # Even one day is too big: the history may be incomplete,
                         # so it must NOT be marked loaded.
                         history_truncated = True
@@ -1217,9 +1220,18 @@ def extract_and_load_orders(days_back=7):
                               f"{window!r} returned {window_orders} orders; Shopify may "
                               "have cut it off, so the history is NOT marked as loaded "
                               "(docs/todo.md, bulk export).")
+                    progress = ""
+                    if kind == "month":
+                        # "month 12 of 36, ~4 min left": a long first sync of
+                        # an old store should not look stuck in the logs.
+                        months_done += 1
+                        per_month = (time.monotonic() - history_started) / months_done
+                        left = per_month * (months_total - months_done) / 60
+                        progress = f" (month {months_done} of {months_total}, ~{left:.0f} min left)"
                     print(f"[shopify]   {window or 'all orders'}: "
                           f"{orders_committed - loaded_before} loaded, "
-                          f"{test_orders_skipped - skipped_before} test order(s) skipped")
+                          f"{test_orders_skipped - skipped_before} test order(s) skipped"
+                          f"{progress}")
 
                 if history_needed and not history_planned:
                     # The recent window is loaded (and committed): now plan the
@@ -1236,8 +1248,8 @@ def extract_and_load_orders(days_back=7):
                         history_pending = True
                     else:
                         full_history = True
-                        windows.extend(months)
-                        kinds.update({m: "month" for m in months})
+                        windows.extend((m, "month") for m in months)
+                        months_total, history_started = len(months), time.monotonic()
                         print(f"[shopify] merchant {merchant_id}: first sync, loading the "
                               f"whole order history in {len(months)} monthly window(s).")
 

@@ -37,6 +37,11 @@ CREATE TABLE IF NOT EXISTS dim_merchants (
     -- Example: merchant added 1 Dec, first sync done 1 Dec 10:42 -> that time.
     history_loaded_at   TIMESTAMPTZ
 );
+-- Existing databases: CREATE TABLE IF NOT EXISTS above skips a table that is
+-- already there, so it would never get a column added later. This line adds
+-- it (scripts/migrate.py runs this file on every deploy before launch). It
+-- does nothing where the column exists and deletes nothing.
+ALTER TABLE dim_merchants ADD COLUMN IF NOT EXISTS history_loaded_at TIMESTAMPTZ;
 
 -- 2. Dim Customers (who the customer is; NOT lifetime metrics)
 --    first_order_date, total_orders_count and total_spend are derived from

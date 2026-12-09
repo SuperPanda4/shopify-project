@@ -450,6 +450,21 @@ def test_history_windows_sort_by_creation_date():
     assert set(sort_keys[1:]) == {"CREATED_AT"}
 
 
+def test_history_prints_progress_per_month(capsys):
+    """Each month's log line says how far the history load is, so a long
+    first sync of an old store does not look stuck."""
+    opened = datetime.now(timezone.utc) - timedelta(days=70)
+    total = len(shopify.month_windows(opened, datetime.now(timezone.utc)))
+    fake = _FakeShopify([[_order(905)]], history_access=_history_access(opened))
+    conn, cur = _history_conn(None)
+
+    _run(fake, conn=conn)
+
+    out = capsys.readouterr().out
+    assert f"month 1 of {total}" in out and f"month {total} of {total}" in out
+    assert "min left" in out
+
+
 def test_summary_counts_each_order_once(capsys):
     """An order in the recent window AND its month is one order in the
     final summary line."""
