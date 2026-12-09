@@ -124,14 +124,63 @@ After launch, each becomes its own `V` file.
   - [x] Money is parsed with `Decimal`, and requests retry on HTTP 429 / 5xx
     and network errors (`shopify_get`, honoring `Retry-After`).
   (Connections are now closed in `try/finally`, with rollback on failure.)
-- [ ] **Shopify 60-day order limit.** Without the `read_all_orders` access
-  scope, Shopify's Orders API only returns orders *created* in the last 60
-  days, whatever filter is used (to be confirmed against Shopify's current
-  docs). Even with `updated_at_min`, a refund on an older order (e.g. 90 days)
-  would then never reach `fact_refunds`, so `net_sales` and
-  `view_customer_metrics.total_spend` stay overstated. Check which scopes the
-  app has. Fix: request `read_all_orders`, or receive refunds through the
-  `refunds/create` webhook (see "Raw events and webhooks").
+- [x] **Shopify 60-day order limit.** Done 2026-12-05: a store's first
+  sync loads the recent window, then its whole history month by month. It
+  needs `read_all_orders` (checked; if missing, only the recent window
+  loads and the history stays pending). A month that may have been cut off
+  by Shopify's paging limit also keeps the history pending. `dim_merchants.history_loaded_at`
+  records when it finished (README, "Full order history"). Follow-ups:
+  - **Public app: ask Shopify for `read_all_orders`** (Dev Dashboard ->
+    app -> Settings -> Access requests, with a reason) before launch.
+    Until approved, a merchant's sync loads the last 30 days only and
+    warns; the history loads on the first run after approval. The
+    dashboard must then show "history still loading" (below), or the
+    merchant sees 30 days as if it were everything.
+  - **Existing databases get the column automatically.** `tables.sql`
+    has an idempotent `ALTER TABLE dim_merchants ADD COLUMN IF NOT EXISTS
+    history_loaded_at TIMESTAMPTZ;` right after the table, so
+    `scripts/migrate.py` adds it wherever it is missing (test DB and
+    production already have it, added by hand 2026-12-06). Every existing
+    merchant then has NULL, so its next sync loads its whole history
+    (usually wanted: 30-day syncs never loaded older orders). Only for a
+    merchant whose whole history is known to be loaded already, skip that
+    reload: `UPDATE dim_merchants SET history_loaded_at = now() WHERE
+    merchant_id = ...;`.
+  - **Resume point for the history load.** A failure in a late month
+    makes the next run start again from the first month (every finished
+    month is loaded again; correct thanks to upserts, but slow and costly
+    for a store with years of orders). Store the last finished window
+    (e.g. in the planned `sync_state` table, see "Sync state and run log")
+    and continue from there.
+  - **Very big stores: bulk export.** A month with 25,000+ orders is
+    already split into day windows (done 2026-12-06); only a single DAY
+    with 25,000+ orders keeps the history pending (the sync warns).
+    Shopify's bulk operations (`bulkOperationRunQuery`) export everything
+    as one file with no paging; use them for such stores.
+  - **Dashboard:** show "history still loading" while `history_loaded_at`
+    is NULL.
+  - **Dev store (2026-12-06):** without `read_all_orders` the sync stopped
+    with the clear message and loaded nothing. Granting it took a new app
+    version in the Dev Dashboard AND approving the "All orders" permission
+    on the store (Dev Dashboard -> Install app -> Update); opening the app
+    did not ask. Then: 2 windows (November and earlier: 18 orders, 11 test
+    skipped; December: 0), `history_loaded_at` set, the next run went back
+    to 30 days. Compare: all OK.
+  - **Prove orders older than 60 days really come (dated check).** Today
+    every dev store order is younger than 60 days, so they would come even
+    WITHOUT `read_all_orders`: the permission's effect is not proven yet.
+    On or after **2027-01-23** (the 23 Nov orders pass 60 days; late
+    February gives a clear margin, ~3 months):
+    1. Set `history_loaded_at` back to NULL for merchant 2001 (test DB).
+    2. Run `python -m etl.extract_shopify`: the 23 Nov orders must be in
+       the "November and earlier" window (the €2,629.95 order).
+    3. Run `scripts/compare_with_shopify.py --since 2026-11-23 --until
+       2026-11-30`: all OK or explained.
+    Fake orders in our database would not prove this: the sync reads from
+    Shopify, so only orders that are really old IN SHOPIFY test the limit.
+  - **Refunds after the history load:** an old order refunded later comes
+    back through the daily `updated_at` window, which also needs
+    `read_all_orders` for orders older than 60 days (granted by then).
 - [ ] **Dev store test: runbook (do the steps in order).** Until now the
   sync has run only against fake Shopify answers. Since 2026-11-22
   `tests/test_extract_shopify_db.py` runs its real SQL on the test DB (two
@@ -286,10 +335,10 @@ After launch, each becomes its own `V` file.
   (restocking fee, return shipping fee), which `refund_amount` excludes
   today. Refunds by typed amount (`REFUND_DISCREPANCY`) are included since
   2026-12-05. Refunds of that kind loaded BEFORE that fix are stored as
-  0.00 and are corrected only when their order is synced again. Today:
-  run a one-off sync for that merchant with a large window, e.g.
-  `extract_and_load_orders(days_back=365)`. The full-history sync
-  (planned) will make a whole reload possible later.
+  0.00 and are corrected only when their order is synced again: reload
+  that merchant's history once (set `dim_merchants.history_loaded_at`
+  back to NULL; the next sync reloads every month). Done on the dev store
+  2026-12-06: 0.00 -> 749.95.
   Not checked on a real store yet:
   - items picked AND a SMALLER amount typed (we expect a positive
     adjustment, subtracted; the sync warns if a refund comes out below 0);

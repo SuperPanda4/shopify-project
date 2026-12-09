@@ -29,8 +29,19 @@ CREATE TABLE IF NOT EXISTS dim_merchants (
     myshopify_domain    VARCHAR(255) UNIQUE NOT NULL,
     currency            VARCHAR(3) NOT NULL CHECK (currency ~ '^[A-Z]{3}$'),  -- ISO 4217, e.g. 'EUR'
     timezone            VARCHAR(64) NOT NULL,   -- IANA name, e.g. 'America/New_York'; drives order_date / refund_date
-    created_at          TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+    created_at          TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+    -- When the sync finished loading the store's WHOLE order history (all
+    -- months since the store opened, etl/extract_shopify.py). NULL = not yet:
+    -- the next sync loads it first, and the dashboard should say "history
+    -- still loading" instead of showing incomplete totals as final.
+    -- Example: merchant added 1 Dec, first sync done 1 Dec 10:42 -> that time.
+    history_loaded_at   TIMESTAMPTZ
 );
+-- Existing databases: CREATE TABLE IF NOT EXISTS above skips a table that is
+-- already there, so it would never get a column added later. This line adds
+-- it (scripts/migrate.py runs this file on every deploy before launch). It
+-- does nothing where the column exists and deletes nothing.
+ALTER TABLE dim_merchants ADD COLUMN IF NOT EXISTS history_loaded_at TIMESTAMPTZ;
 
 -- 2. Dim Customers (who the customer is; NOT lifetime metrics)
 --    first_order_date, total_orders_count and total_spend are derived from

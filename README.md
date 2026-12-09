@@ -97,7 +97,9 @@ python scripts/seed_mock_data.py   # runs the migration runner (tables + views),
 ### Running the pipelines
 
 All pipelines run from the repo root as modules. Each ad connector takes `--days`
-(default 30). Shopify always syncs the last 30 days.
+(default 30). Shopify syncs the orders changed in the last 30 days, except
+on a store's first sync, which loads its whole order history (see "Full
+order history" below).
 
 ```bash
 python -m etl.extract_shopify
@@ -374,6 +376,41 @@ unused part afterwards, so a list asked as `first: 100` that returns 2 items
 needs ~300 points free but uses only ~10. Every request prints its real
 cost (`query cost X (asked Y)`) so the page sizes can be tuned.
 
+**Full order history.** The daily sync asks for orders *changed* in the
+last 30 days. A new merchant with 3 years of orders would then see only one
+month, so a store's **first** sync loads everything since the store opened
+instead. "First" means `dim_merchants.history_loaded_at` is empty (NULL).
+
+- It first loads the usual "changed in the last 30 days" window, so
+  today's orders never wait for the history (an old month that keeps
+  failing cannot freeze the daily numbers).
+- Then it loads one calendar month at a time (`created_at` windows, sorted
+  by creation date). Shopify pages through at most 25,000 objects per
+  search ([pagination limits](https://shopify.dev/docs/api/usage/pagination-graphql)),
+  and a failure costs at most one month. A month that reaches 25,000
+  orders may be cut off, so it is loaded again **one day at a time**
+  (e.g. a 40,000-order November becomes 30 day searches of ~1,300). Only a
+  single day with 25,000+ orders keeps the history pending (a warning says
+  so; such a store needs Shopify's bulk export). Example: a store opened 2024-03-10 synced on
+  2026-12-05 -> 34 windows, from "March 2024 and earlier" to "December 2026".
+- Each order arrives with its current refunds, so old refunds load too.
+- When every month has loaded, `history_loaded_at` gets the time, and later
+  runs go back to the 30-day window. If a month fails, the date stays
+  empty and the next run loads the history again (safe: every write is an
+  upsert).
+- It needs the **`read_all_orders`** permission. Without it Shopify quietly
+  returns only the last 60 days, and the load would look complete. After
+  the 30-day window, the sync checks the app's permissions. If it is
+  missing (or the check fails), it loads nothing more, prints a warning,
+  and leaves `history_loaded_at` empty, so the daily sync keeps working and the history loads on the
+  first run after the permission is granted. On a dev store: add it to the
+  app's access scopes in the Dev Dashboard, release a new version, then
+  approve it on the store (Dev Dashboard -> Install app -> Update). A
+  public app must ask Shopify for it (Dev Dashboard -> app -> Settings ->
+  Access requests), with a reason.
+- Until `history_loaded_at` is set, the dashboard should show "history
+  still loading" instead of presenting incomplete totals as final.
+
 **Field mapping** (REST name -> GraphQL name) is listed above
 `ORDERS_QUERY` in the code.
 
@@ -400,7 +437,7 @@ Set these in your `.env` file.
 | `SHOPIFY_CLIENT_ID` | ✅* | Client ID of the app in the Dev Dashboard. With the secret below, the sync fetches a 24-hour access token itself (client credentials grant; works for stores in the app's own organization, e.g. a dev store) |
 | `SHOPIFY_CLIENT_SECRET` | ✅* | Client secret of that app. Never commit or print it |
 | `SHOPIFY_ADMIN_ACCESS_TOKEN` | | Optional fixed token (older custom apps). When set and not empty it is used instead of the client ID / secret (*then those two are not needed) |
-| (app permissions) | ✅ | Set on the app in the Dev Dashboard: `read_orders`, `read_customers` for the sync; `read_reports` for `scripts/compare_with_shopify.py` (Shopify's own sales report) |
+| (app permissions) | ✅ | Set on the app in the Dev Dashboard: `read_orders`, `read_customers` for the sync; `read_all_orders` for a store's first sync (whole order history; without it Shopify shows only 60 days); `read_reports` for `scripts/compare_with_shopify.py` (Shopify's own sales report) |
 | `SHOPIFY_API_VERSION` | | Default `2026-10` (latest stable as of Nov 2026; Shopify supports each version ~12 months) |
 
 ### Meta Ads

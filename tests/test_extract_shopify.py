@@ -10,7 +10,9 @@ _FakeShopify looks at WHICH query was sent and answers like Shopify would:
   * OrdersChangedSince -> the next page of orders (pages given by the test);
   * OrderLineItems     -> the remaining line items of one big order;
   * RefundLineItems    -> the refunded items of one refund, and its order
-                          adjustments (money refunded without an item).
+                          adjustments (money refunded without an item);
+  * HistoryAccess      -> the app's permissions and the store's opening date
+                          (first sync: whole order history).
 
 What it covers:
 * Customer handling: guest ("customer": null), customer missing, known customer.
@@ -157,10 +159,13 @@ class _FakeShopify:
     refund_adjustments: {refund gid: [(reason, amount), ...]} for RefundLineItems
     more_line_items:  {order gid: [amount, ...]} for OrderLineItems
     all_refunds:      {order gid: [refund, ...]} for OrderRefunds
+    pages_by_query:   {search filter: pages} when windows differ (full history)
+    history_access:   answer to HistoryAccess (scopes, store opening date)
     """
 
     def __init__(self, pages, refund_lines=None, more_line_items=None, all_refunds=None,
-                 shop=None, refund_adjustments=None):
+                 shop=None, refund_adjustments=None, pages_by_query=None,
+                 history_access=None):
         self.pages = pages
         # Answer to StoreSettings (check_store_settings). The default matches
         # the merchant row of tests/test_extract_shopify_db.py.
@@ -171,6 +176,9 @@ class _FakeShopify:
         self.refund_adjustments = refund_adjustments or {}
         self.more_line_items = more_line_items or {}
         self.all_refunds = all_refunds or {}
+        self.pages_by_query = pages_by_query or {}
+        self.history_access = history_access
+        self.history_requests = 0    # HistoryAccess calls
         self.order_requests = []     # variables of every OrdersChangedSince call
         self.refund_list_requests = []   # order gids sent to OrderRefunds
 
@@ -181,13 +189,17 @@ class _FakeShopify:
         if "OrderRefunds" in query:
             self.refund_list_requests.append(variables["id"])
             return _ok({"data": {"order": {"refunds": self.all_refunds[variables["id"]]}}})
+        if "HistoryAccess" in query:
+            self.history_requests += 1
+            return _ok({"data": self.history_access})
         if "OrdersChangedSince" in query:
             self.order_requests.append(dict(variables))
+            pages = self.pages_by_query.get(variables["query"], self.pages)
             index = int(variables["after"] or 0)          # cursor = page number
-            has_next = index + 1 < len(self.pages)
+            has_next = index + 1 < len(pages)
             return _ok({"data": {"orders": {
                 "pageInfo": {"hasNextPage": has_next, "endCursor": str(index + 1) if has_next else None},
-                "nodes": self.pages[index] if self.pages else []}}})
+                "nodes": pages[index] if pages else []}}})
         if "RefundLineItems" in query:
             lines = self.refund_lines.get(variables["id"], [])
             adjustments = self.refund_adjustments.get(variables["id"], [])
@@ -228,6 +240,241 @@ def _run(fake, timezone=TEST_TIMEZONE, conn=None, execute_side_effect=None):
 def _run_sync(orders, timezone=TEST_TIMEZONE, table="fact_orders", **fake_kwargs):
     """One page of `orders`; returns the rows captured for `table`."""
     return _run(_FakeShopify([orders], **fake_kwargs), timezone=timezone)[table]
+
+
+# --- Full order history (first sync of a store) -------------------------------
+# dim_merchants.history_loaded_at NULL = the store's history was never loaded:
+# the sync loads every month since the store opened, then sets the date.
+
+def _history_conn(history_loaded_at):
+    """A mock DB connection whose SELECT history_loaded_at returns the value."""
+    conn = mock.MagicMock()
+    cur = conn.cursor.return_value.__enter__.return_value
+    cur.fetchone.return_value = (history_loaded_at,)
+    return conn, cur
+
+
+def _history_access(opened, scopes=("read_orders", "read_all_orders")):
+    return {"shop": {"createdAt": opened.strftime("%Y-%m-%dT%H:%M:%SZ")},
+            "currentAppInstallation": {"accessScopes": [{"handle": h} for h in scopes]}}
+
+
+def _history_set(cur):
+    """True if the sync ran the UPDATE that marks the history as loaded."""
+    return any("history_loaded_at = now()" in str(c.args[0]) for c in cur.execute.call_args_list)
+
+
+def test_month_windows_dev_store_example():
+    """Store opened 23 Nov, today 5 Dec: November (and earlier), then December."""
+    windows = shopify.month_windows(datetime(2026, 11, 23, 14, 22, tzinfo=timezone.utc),
+                                    datetime(2026, 12, 5, 18, 0, tzinfo=timezone.utc))
+    assert windows == ["created_at:<'2026-12-01T00:00:00Z'",
+                       "created_at:>='2026-12-01T00:00:00Z'"]
+
+
+def test_month_windows_cross_the_new_year_without_gaps():
+    """Dec 2025 -> Feb 2026: 3 windows, each starting where the last ended."""
+    windows = shopify.month_windows(datetime(2025, 12, 10, tzinfo=timezone.utc),
+                                    datetime(2026, 2, 3, tzinfo=timezone.utc))
+    assert windows == ["created_at:<'2026-01-01T00:00:00Z'",
+                       "created_at:>='2026-01-01T00:00:00Z' created_at:<'2026-02-01T00:00:00Z'",
+                       "created_at:>='2026-02-01T00:00:00Z'"]
+
+
+def test_month_windows_same_month_is_one_unfiltered_window():
+    assert shopify.month_windows(datetime(2026, 12, 1, tzinfo=timezone.utc),
+                                 datetime(2026, 12, 5, tzinfo=timezone.utc)) == [""]
+
+
+def test_first_sync_loads_recent_window_then_every_month_then_marks_history_loaded():
+    """history_loaded_at NULL: the usual recent window FIRST (today's orders
+    never wait for the history), then one window per month, then
+    history_loaded_at is set."""
+    opened = datetime.now(timezone.utc) - timedelta(days=70)    # 3 or 4 months
+    windows = shopify.month_windows(opened, datetime.now(timezone.utc))
+    fake = _FakeShopify([[_order(799)]], history_access=_history_access(opened),
+                        pages_by_query={w: [[_order(800 + i)]] for i, w in enumerate(windows)})
+    conn, cur = _history_conn(None)
+
+    rows = _run(fake, conn=conn)["fact_orders"]
+
+    queries = [v["query"] for v in fake.order_requests]
+    assert queries[0].startswith("updated_at:>=")
+    assert queries[1:] == windows
+    assert sorted(r[0] for r in rows) == [799] + [800 + i for i in range(len(windows))]
+    assert _history_set(cur)
+
+
+def test_first_sync_without_read_all_orders_keeps_the_daily_sync(capsys):
+    """Without read_all_orders Shopify would return only 60 days, so the
+    history is NOT loaded and NOT marked as loaded (it would LOOK complete).
+    The usual recent window still loads, so a store whose permission is
+    pending (e.g. during Shopify's review) keeps its daily numbers."""
+    opened = datetime.now(timezone.utc) - timedelta(days=400)
+    fake = _FakeShopify([[_order(810)]],
+                        history_access=_history_access(opened, scopes=("read_orders",)))
+    conn, cur = _history_conn(None)
+
+    rows = _run(fake, conn=conn)["fact_orders"]
+
+    assert len(fake.order_requests) == 1
+    assert fake.order_requests[0]["query"].startswith("updated_at:>=")
+    assert [r[0] for r in rows] == [810]
+    assert not _history_set(cur)
+    out = capsys.readouterr().out
+    assert "read_all_orders" in out and "NOT loaded" in out
+
+
+def test_missing_store_opening_date_postpones_the_history(capsys):
+    """No shop.createdAt: a clear warning naming the merchant (not a bare
+    KeyError), today's orders still load, the history stays pending."""
+    fake = _FakeShopify([[_order(811)]], history_access={
+        "shop": {}, "currentAppInstallation": {"accessScopes": [{"handle": "read_all_orders"}]}})
+    conn, cur = _history_conn(None)
+
+    rows = _run(fake, conn=conn)["fact_orders"]
+
+    assert [r[0] for r in rows] == [811]
+    assert not _history_set(cur)
+    out = capsys.readouterr().out
+    assert "opening date" in out and "merchant" in out
+
+
+def test_failed_permission_check_still_loads_todays_orders(capsys):
+    """The permission check itself fails (a Shopify error): the recent window
+    was already loaded before it, and the history stays pending."""
+    fake = _FakeShopify([[_order(812)]])
+
+    def failing_history_check(url, headers=None, json=None, timeout=None):
+        if "HistoryAccess" in json["query"]:
+            return _ok({"errors": [{"message": "Internal error"}]})
+        return fake(url, headers=headers, json=json, timeout=timeout)
+
+    conn, cur = _history_conn(None)
+    rows = _run(failing_history_check, conn=conn)["fact_orders"]
+
+    assert [r[0] for r in rows] == [812]
+    assert not _history_set(cur)
+    assert "stays pending" in capsys.readouterr().out
+
+
+def test_day_windows_split_a_closed_month():
+    """November 2025 -> 30 day windows, first 1 Nov, last 30 Nov, no gaps."""
+    days = shopify.day_windows(
+        "created_at:>='2025-11-01T00:00:00Z' created_at:<'2025-12-01T00:00:00Z'",
+        datetime(2026, 12, 6, tzinfo=timezone.utc))
+    assert len(days) == 30
+    assert days[0] == "created_at:>='2025-11-01T00:00:00Z' created_at:<'2025-11-02T00:00:00Z'"
+    assert days[-1] == "created_at:>='2025-11-30T00:00:00Z' created_at:<'2025-12-01T00:00:00Z'"
+
+
+def test_day_windows_keep_open_sides_open():
+    """First month window ("before 1 Dec") -> "before 1 Nov" + 30 November
+    days. Last month window ("from 1 Dec on", today 6 Dec) -> 1..5 Dec, then
+    an open "from 6 Dec on" window. Nothing is lost at either end."""
+    now = datetime(2026, 12, 6, 15, 0, tzinfo=timezone.utc)
+    first = shopify.day_windows("created_at:<'2026-12-01T00:00:00Z'", now)
+    assert first[0] == "created_at:<'2026-11-01T00:00:00Z'"
+    assert first[1] == "created_at:>='2026-11-01T00:00:00Z' created_at:<'2026-11-02T00:00:00Z'"
+    assert len(first) == 31
+    last = shopify.day_windows("created_at:>='2026-12-01T00:00:00Z'", now)
+    assert last[-1] == "created_at:>='2026-12-06T00:00:00Z'"
+    assert len(last) == 6
+
+
+def test_cut_off_month_is_loaded_again_day_by_day():
+    """A month returns as many orders as Shopify's paging limit: it is loaded
+    again one day at a time, right after it, and then the history counts as
+    loaded (no endless nightly reload)."""
+    opened = datetime.now(timezone.utc) - timedelta(days=70)
+    windows = shopify.month_windows(opened, datetime.now(timezone.utc))
+    pages = {windows[0]: [[_order(840), _order(841)]]}          # hits the limit of 2
+    pages.update({w: [[_order(850 + i)]] for i, w in enumerate(windows[1:])})
+    fake = _FakeShopify([[_order(839)]], history_access=_history_access(opened),
+                        pages_by_query=pages)   # any day window: 1 order (below 2)
+    conn, cur = _history_conn(None)
+
+    # Limit lowered to 2 for the test (really 25,000).
+    with mock.patch.object(shopify, "MAX_ORDERS_PER_WINDOW", 2):
+        _run(fake, conn=conn)
+
+    queries = [v["query"] for v in fake.order_requests]
+    days = shopify.day_windows(windows[0], datetime.now(timezone.utc))
+    at = queries.index(windows[0])
+    assert queries[at + 1: at + 1 + len(days)] == days        # right after the month
+    assert queries[at + 1 + len(days)] == windows[1]          # then the next month
+    assert _history_set(cur)
+
+
+def test_cut_off_day_keeps_history_pending(capsys):
+    """Even a single day reaches the limit: the history may be incomplete,
+    so history_loaded_at stays NULL and a warning says why."""
+    opened = datetime.now(timezone.utc) - timedelta(days=70)
+    fake = _FakeShopify([[_order(870)]], history_access=_history_access(opened))
+    conn, cur = _history_conn(None)
+
+    # Limit 1: every window with an order hits it (months, then their days).
+    with mock.patch.object(shopify, "MAX_ORDERS_PER_WINDOW", 1):
+        _run(fake, conn=conn)
+
+    assert not _history_set(cur)
+    assert "NOT marked as loaded" in capsys.readouterr().out
+
+
+def test_recent_window_never_counts_as_cut_off():
+    """A busy store with as many recent changes as the limit still gets its
+    history marked loaded: the recent window is not part of the history."""
+    opened = datetime.now(timezone.utc) - timedelta(days=70)
+    windows = shopify.month_windows(opened, datetime.now(timezone.utc))
+    fake = _FakeShopify([[_order(880), _order(881)]], history_access=_history_access(opened),
+                        pages_by_query={w: [[_order(890 + i)]] for i, w in enumerate(windows)})
+    conn, cur = _history_conn(None)
+
+    with mock.patch.object(shopify, "MAX_ORDERS_PER_WINDOW", 2):
+        _run(fake, conn=conn)
+
+    assert _history_set(cur)
+
+
+def test_history_windows_sort_by_creation_date():
+    """The recent window sorts by UPDATED_AT, history windows by CREATED_AT
+    (matching their filter, as Shopify advises for large stores)."""
+    opened = datetime.now(timezone.utc) - timedelta(days=70)
+    fake = _FakeShopify([[_order(900)]], history_access=_history_access(opened))
+    conn, cur = _history_conn(None)
+
+    _run(fake, conn=conn)
+
+    sort_keys = [v["sortKey"] for v in fake.order_requests]
+    assert sort_keys[0] == "UPDATED_AT"
+    assert set(sort_keys[1:]) == {"CREATED_AT"}
+
+
+def test_history_prints_progress_per_month(capsys):
+    """Each month's log line says how far the history load is, so a long
+    first sync of an old store does not look stuck."""
+    opened = datetime.now(timezone.utc) - timedelta(days=70)
+    total = len(shopify.month_windows(opened, datetime.now(timezone.utc)))
+    fake = _FakeShopify([[_order(905)]], history_access=_history_access(opened))
+    conn, cur = _history_conn(None)
+
+    _run(fake, conn=conn)
+
+    out = capsys.readouterr().out
+    assert f"month 1 of {total}" in out and f"month {total} of {total}" in out
+    assert "min left" in out
+
+
+def test_summary_counts_each_order_once(capsys):
+    """An order in the recent window AND its month is one order in the
+    final summary line."""
+    opened = datetime.now(timezone.utc) - timedelta(days=70)
+    fake = _FakeShopify([[_order(910)]], history_access=_history_access(opened))
+    conn, cur = _history_conn(None)       # every window returns order 910
+
+    _run(fake, conn=conn)
+
+    assert "1 orders (last" in capsys.readouterr().out
 
 
 # --- Test orders ---------------------------------------------------------------

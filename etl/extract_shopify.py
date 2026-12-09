@@ -206,8 +206,9 @@ ALL_REFUNDS_PER_ORDER = 250
 # Every ...Set field holds shopMoney (shop currency) and presentmentMoney (the
 # buyer's currency). We always read shopMoney, as REST's plain fields did.
 ORDERS_QUERY = """
-query OrdersChangedSince($first: Int!, $after: String, $query: String!, $lineItemsFirst: Int!) {
-  orders(first: $first, after: $after, query: $query, sortKey: UPDATED_AT) {
+query OrdersChangedSince($first: Int!, $after: String, $query: String!, $lineItemsFirst: Int!,
+                         $sortKey: OrderSortKeys = UPDATED_AT) {
+  orders(first: $first, after: $after, query: $query, sortKey: $sortKey) {
     pageInfo { hasNextPage endCursor }
     nodes {
       id
@@ -818,6 +819,162 @@ def order_record(order: dict, merchant_id: int, tz_name: str) -> tuple:
     )
 
 
+# --- Full order history (first sync of a store) ------------------------------
+# The daily sync asks for orders CHANGED in the last `days_back` days. A new
+# merchant with 3 years of orders would then see only the last month. So the
+# FIRST sync of a store (dim_merchants.history_loaded_at is NULL) loads every
+# order since the store opened instead, one calendar month at a time:
+#   store opened 2024-03-10, today 2026-12-05 ->
+#     created_at:<'2024-04-01'                        (March 2024 and earlier)
+#     created_at:>='2024-04-01' created_at:<'2024-05-01'
+#     ...
+#     created_at:>='2026-12-01'                       (December, up to now)
+# Why months, not one big list: Shopify pages through at most 25,000 objects
+# per search ("Shopify limits pagination of arrays of objects to 25,000
+# objects", https://shopify.dev/docs/api/usage/pagination-graphql), and a
+# failure then costs at most one month (pages already committed stay;
+# re-running is safe, every write is an upsert).
+# A month that still reaches 25,000 orders (e.g. a huge Black Friday) may
+# have been cut off, so it is split into DAY windows, loaded right after it:
+#   created_at:>='2025-11-01' created_at:<'2025-12-01'  -> 40,000, cut off
+#   -> created_at:>='2025-11-01' created_at:<'2025-11-02', ... (30 windows)
+# Only a single DAY with 25,000+ orders keeps the history pending (such a
+# store needs Shopify's bulk export, docs/todo.md). The recent window never
+# counts: it is the daily freshness load, not part of the history.
+# Filter syntax (date in quotes, :>= / :<): https://shopify.dev/docs/api/usage/search-syntax
+# History windows are sorted by CREATED_AT to match their created_at filter:
+# Shopify warns a range search on another field than the sort key "might
+# timeout or return an error" on large stores (same page).
+# The first window has no lower bound and the last no upper bound, so an
+# order created before the opening date (imported) or during the run is not
+# missed. Boundaries are UTC midnights: the windows only need to touch each
+# other without gaps; order_date still comes from the store's time zone.
+# Each order arrives with its CURRENT refunds, so old refunds load too.
+#
+# The usual "changed in the last days_back days" window runs FIRST, then the
+# months: if an old month keeps failing, today's orders are still loaded
+# (the run then reports the failure, and the next run tries the history
+# again, because history_loaded_at stays NULL).
+#
+# Needs the read_all_orders permission: without it Shopify quietly returns
+# only the last 60 days, and the load would LOOK complete. So it is checked
+# (after the recent window) before any month loads. If it is missing, or the
+# check fails, the history is NOT loaded and NOT marked as loaded: the run
+# keeps the recent window only and prints a warning.
+# A store's daily sync keeps working while the permission is pending (e.g.
+# while Shopify reviews the public app's request), and the history loads
+# on the first run after it is granted.
+HISTORY_ACCESS_QUERY = """
+query HistoryAccess {
+  shop { createdAt }
+  currentAppInstallation { accessScopes { handle } }
+}
+"""
+FULL_HISTORY_SCOPE = "read_all_orders"
+# A window that returns this many orders may have been cut off by Shopify's
+# paging limit: a month is then split into days, a day keeps the history
+# pending (see above).
+MAX_ORDERS_PER_WINDOW = 25_000
+DAY = timedelta(days=1)
+
+
+def _created_filter(start, end) -> str:
+    """Search filter for orders created in [start, end); None = open side."""
+    parts = []
+    if start is not None:
+        parts.append(f"created_at:>='{start.strftime('%Y-%m-%dT%H:%M:%SZ')}'")
+    if end is not None:
+        parts.append(f"created_at:<'{end.strftime('%Y-%m-%dT%H:%M:%SZ')}'")
+    return " ".join(parts)
+
+
+def _filter_bounds(window: str):
+    """(start, end) of a filter built by _created_filter / month_windows."""
+    def find(op):
+        marker = f"created_at:{op}'"
+        if marker not in window:
+            return None
+        value = window.split(marker, 1)[1].split("'", 1)[0]
+        return datetime.fromisoformat(value)
+    return find(">="), find("<")
+
+
+def day_windows(window: str, now: datetime) -> list:
+    """Split a month window into one window per day, without gaps.
+
+    Example: "created_at:>='2025-11-01T00:00:00Z' created_at:<'2025-12-01T00:00:00Z'"
+      -> 30 windows, 1 Nov to 30 Nov.
+    An open side stays open: the first month window ("everything before
+    1 Dec") becomes "before 1 Nov" + one window per November day; the last
+    one ("from 1 Dec on") ends with an open "from today on" window.
+    """
+    now = now.astimezone(timezone.utc)
+    start, end = _filter_bounds(window)
+    if start is None:   # month = the one before `end` (or this month)
+        ref = (end - DAY) if end is not None else now
+        first = datetime(ref.year, ref.month, 1, tzinfo=timezone.utc)
+    else:
+        first = start
+    last = end if end is not None else datetime(now.year, now.month, now.day,
+                                                 tzinfo=timezone.utc) + DAY
+    edges = []
+    day = first
+    while day < last:
+        edges.append(day)
+        day += DAY
+    edges.append(last)
+    pairs = list(zip(edges, edges[1:]))
+    if start is None:
+        pairs.insert(0, (None, first))          # everything before that month
+    if end is None:
+        pairs[-1] = (pairs[-1][0], None)        # today and anything after
+    return [_created_filter(a, b) for a, b in pairs]
+
+
+def month_windows(opened: datetime, now: datetime) -> list:
+    """Search filters, one per calendar month from `opened` to `now` (UTC).
+
+    Example: opened 2026-11-23, now 2026-12-05 ->
+      ["created_at:<'2026-12-01T00:00:00Z'", "created_at:>='2026-12-01T00:00:00Z'"]
+    Same month -> [""] (no filter: every order).
+    """
+    opened, now = opened.astimezone(timezone.utc), now.astimezone(timezone.utc)
+    # The first day of every month after the opening month, up to this month.
+    starts = []
+    year, month = opened.year, opened.month
+    while (year, month) < (now.year, now.month):
+        year, month = (year + 1, 1) if month == 12 else (year, month + 1)
+        starts.append(datetime(year, month, 1, tzinfo=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+    if not starts:
+        return [""]
+    windows = [f"created_at:<'{starts[0]}'"]
+    windows += [f"created_at:>='{a}' created_at:<'{b}'" for a, b in zip(starts, starts[1:])]
+    windows.append(f"created_at:>='{starts[-1]}'")
+    return windows
+
+
+def full_history_windows(merchant_id: int):
+    """month_windows from the store's opening date to now, or None if the
+    app lacks read_all_orders (a warning is printed; nothing is raised, so
+    the caller still runs the usual recent window).
+    Raises RuntimeError if Shopify sends no opening date."""
+    data = graphql_request(HISTORY_ACCESS_QUERY, {}, merchant_id)
+    scopes = {s.get("handle") for s in
+              ((data.get("currentAppInstallation") or {}).get("accessScopes") or [])}
+    if FULL_HISTORY_SCOPE not in scopes:
+        print(f"[shopify] WARNING merchant {merchant_id}: the app lacks the "
+              f"{FULL_HISTORY_SCOPE} permission, so Shopify would return only the last 60 "
+              f"days. Whole history NOT loaded (history_loaded_at stays empty; the next run "
+              f"tries again); loading the recent window only. Add {FULL_HISTORY_SCOPE} to "
+              f"the app (README, 'Full order history').")
+        return None
+    created_at = (data.get("shop") or {}).get("createdAt")
+    if not created_at:
+        raise RuntimeError(f"Merchant {merchant_id}: Shopify sent no store opening date "
+                           "(shop.createdAt); cannot plan the history load.")
+    return month_windows(datetime.fromisoformat(created_at), datetime.now(timezone.utc))
+
+
 def extract_and_load_orders(days_back=7):
     # Tenant this store belongs to. fact_orders.merchant_id is NOT NULL and
     # every row must carry it, or the insert fails / data loses its tenant.
@@ -832,10 +989,21 @@ def extract_and_load_orders(days_back=7):
     # Note: without the read_all_orders permission Shopify only shows the
     # last 60 days of orders, whatever the window says.
     updated_since = (datetime.now(timezone.utc) - timedelta(days=days_back)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    # Normally ONE window: orders changed recently. The first sync of a store
+    # replaces it with one window per month of its history (see above).
+    # Each entry: (search filter, kind). kind = "recent" / "month" / "day";
+    # kept next to its filter because two windows can have the same text
+    # (on the 1st of a month the last month window and its last day window).
+    windows = [(f"updated_at:>='{updated_since}'", "recent")]
+    history_needed = False      # history_loaded_at is NULL (read from the DB)
+    history_planned = False     # months planned (after the recent window)
+    full_history = False        # loading the whole history in THIS run
+    history_pending = False     # history needed but could not be planned
+    history_truncated = False   # a window may have been cut off by Shopify
     variables = {
         "first": ORDERS_PER_PAGE,
         "after": None,                       # None = start at the first page
-        "query": f"updated_at:>='{updated_since}'",
+        "query": windows[0][0],
         "lineItemsFirst": LINE_ITEMS_PER_ORDER,
     }
 
@@ -844,6 +1012,9 @@ def extract_and_load_orders(days_back=7):
     # committed before the failing one stay in the database.
     pages_committed = 0
     orders_committed = 0
+    orders_seen = set()         # distinct order ids loaded (a window can repeat one)
+    months_done = months_total = 0      # progress of the history load
+    history_started = 0.0
     test_orders_skipped = 0     # test orders seen and left out (see TEST ORDERS)
     try:
         with conn.cursor() as cur:
@@ -851,168 +1022,244 @@ def extract_and_load_orders(days_back=7):
             # Also checks our copy against Shopify's settings (stops if the
             # currency changed, follows a time zone change).
             tz_name = check_store_settings(cur, merchant_id)
+            # Has this store's whole history been loaded yet? (NULL = no.)
+            cur.execute("SELECT history_loaded_at FROM dim_merchants WHERE merchant_id = %s",
+                        (merchant_id,))
+            history_needed = (cur.fetchone() or [None])[0] is None
             # End the read's transaction now (and save a time zone update).
             # Otherwise the connection sits "idle in transaction" through the first page's Shopify requests
             # and pauses (up to a minute), which some databases cut off.
             conn.commit()
+            # `windows` starts with the recent window only. When the history is
+            # needed, the months are planned AFTER it has loaded and appended
+            # to the list; a cut-off month gets its days inserted right after
+            # it. So today's orders are loaded even if planning fails.
+            position = 0
+            while position < len(windows):
+                window, kind = windows[position]
+                position += 1
+                variables["query"], variables["after"] = window, None
+                # Sort by the field the window filters on (see above).
+                variables["sortKey"] = "UPDATED_AT" if kind == "recent" else "CREATED_AT"
+                window_orders = 0       # orders seen in this window (test orders too)
+                loaded_before, skipped_before = orders_committed, test_orders_skipped
+                while True:
+                    # Retries 429 / 5xx / network errors / THROTTLED; raises if they persist.
+                    connection = graphql_request(ORDERS_QUERY, variables, merchant_id).get("orders") or {}
+                    orders = connection.get("nodes") or []
+                    window_orders += len(orders)
 
-            while True:
-                # Retries 429 / 5xx / network errors / THROTTLED; raises if they persist.
-                connection = graphql_request(ORDERS_QUERY, variables, merchant_id).get("orders") or {}
-                orders = connection.get("nodes") or []
+                    if not orders:
+                        break
 
-                if not orders:
-                    break
+                    order_records = []
+                    refund_rows = []
+                    # Keyed by customer id: one customer can place several orders on the
+                    # same page, and a duplicate key inside one INSERT ... ON CONFLICT
+                    # DO UPDATE fails ("cannot affect row a second time").
+                    customer_rows = {}
+                    for order in orders:
+                        # TEST ORDERS: orders paid with a test card (e.g. the Bogus
+                        # Gateway, or a payment provider in test mode) are not real
+                        # sales. Shopify leaves them out of its own reports, so we
+                        # do too: no order, refund or customer row is written. The
+                        # flag is fixed once the order is placed.
+                        # Example: a merchant tries their checkout with card "1"
+                        # -> that 600 order is skipped, not counted as revenue.
+                        if order.get("test"):
+                            test_orders_skipped += 1
+                            continue
+                        customer_row = customer_record(order, merchant_id)
+                        if customer_row:
+                            # Keep the FIRST row seen: a later order of the same customer
+                            # may carry fewer details and must not overwrite them.
+                            customer_rows.setdefault(customer_row[0], customer_row)
 
-                order_records = []
-                refund_rows = []
-                # Keyed by customer id: one customer can place several orders on the
-                # same page, and a duplicate key inside one INSERT ... ON CONFLICT
-                # DO UPDATE fails ("cannot affect row a second time").
-                customer_rows = {}
-                for order in orders:
-                    # TEST ORDERS: orders paid with a test card (e.g. the Bogus
-                    # Gateway, or a payment provider in test mode) are not real
-                    # sales. Shopify leaves them out of its own reports, so we
-                    # do too: no order, refund or customer row is written. The
-                    # flag is fixed once the order is placed.
-                    # Example: a merchant tries their checkout with card "1"
-                    # -> that 600 order is skipped, not counted as revenue.
-                    if order.get("test"):
-                        test_orders_skipped += 1
-                        continue
-                    customer_row = customer_record(order, merchant_id)
-                    if customer_row:
-                        # Keep the FIRST row seen: a later order of the same customer
-                        # may carry fewer details and must not overwrite them.
-                        customer_rows.setdefault(customer_row[0], customer_row)
+                        # A guest order loads with customer_id = NULL (allowed by fact_orders).
+                        order_records.append(order_record(order, merchant_id, tz_name))
+                        # Each refund becomes its own fact_refunds row dated on the refund day.
+                        refund_rows.extend(refund_records(order, merchant_id, tz_name))
 
-                    # A guest order loads with customer_id = NULL (allowed by fact_orders).
-                    order_records.append(order_record(order, merchant_id, tz_name))
-                    # Each refund becomes its own fact_refunds row dated on the refund day.
-                    refund_rows.extend(refund_records(order, merchant_id, tz_name))
+                    # 1. Customers first: the orders below reference them through the
+                    #    (merchant_id, customer_id) foreign key. Same transaction as the
+                    #    orders and refunds, so a page commits all together or not at all.
+                    #    On conflict, keep a known country if Shopify now sends none.
+                    #
+                    # TODO(redact): REQUIRED before any customers/redact handler ships.
+                    # This upsert writes every customer embedded in a fetched order, with
+                    # no check. Because the sync re-fetches any order CHANGED in the
+                    # window (updated_at), a customer we deleted comes back here as
+                    # soon as one of their old orders changes in Shopify (a tag, a
+                    # fulfillment, a refund). The orders upsert below keeps such orders
+                    # unlinked (empty customer_id stays empty), but this row is
+                    # re-created. Fix: before building customer_rows, drop every
+                    # customer id on the do-not-restore list (redact log) and load that
+                    # order as a guest. See docs/todo.md "Redact requests".
+                    if customer_rows:
+                        customer_upsert = """
+                        INSERT INTO dim_customers (customer_id, merchant_id, created_at, country_code)
+                        VALUES %s
+                        ON CONFLICT (merchant_id, customer_id) DO UPDATE SET
+                            country_code = COALESCE(EXCLUDED.country_code, dim_customers.country_code);
+                        """
+                        execute_values(cur, customer_upsert, list(customer_rows.values()))
 
-                # 1. Customers first: the orders below reference them through the
-                #    (merchant_id, customer_id) foreign key. Same transaction as the
-                #    orders and refunds, so a page commits all together or not at all.
-                #    On conflict, keep a known country if Shopify now sends none.
-                #
-                # TODO(redact): REQUIRED before any customers/redact handler ships.
-                # This upsert writes every customer embedded in a fetched order, with
-                # no check. Because the sync re-fetches any order CHANGED in the
-                # window (updated_at), a customer we deleted comes back here as
-                # soon as one of their old orders changes in Shopify (a tag, a
-                # fulfillment, a refund). The orders upsert below keeps such orders
-                # unlinked (empty customer_id stays empty), but this row is
-                # re-created. Fix: before building customer_rows, drop every
-                # customer id on the do-not-restore list (redact log) and load that
-                # order as a guest. See docs/todo.md "Redact requests".
-                if customer_rows:
-                    customer_upsert = """
-                    INSERT INTO dim_customers (customer_id, merchant_id, created_at, country_code)
-                    VALUES %s
-                    ON CONFLICT (merchant_id, customer_id) DO UPDATE SET
-                        country_code = COALESCE(EXCLUDED.country_code, dim_customers.country_code);
-                    """
-                    execute_values(cur, customer_upsert, list(customer_rows.values()))
-
-                # 2. Orders. The conflict target is the composite tenant key
-                #    (merchant_id, order_id), matching the primary key.
-                #
-                # When an order we already have comes back, overwrite every column
-                # that can change after the order was placed:
-                #   financial_status      paid -> partially_refunded -> refunded
-                #   gross/discount/tax    order edits
-                #   customer_id           moved to another customer, or removed.
-                #                         RULE: once OUR row has no customer
-                #                         (customer_id NULL), it stays NULL. NULL
-                #                         in our table means "guest" or "customer
-                #                         deleted here" (ON DELETE SET NULL,
-                #                         customers/redact), and we cannot tell the
-                #                         two apart, so Shopify must never fill it
-                #                         back in: that would silently undo a
-                #                         deletion (sql/tables.sql, README).
-                #                         Accepted cost: a guest order that later
-                #                         gets a customer attached in Shopify stays
-                #                         a guest order here. A permanent rule,
-                #                         independent of the do-not-restore list
-                #                         (docs/todo.md "Redact requests"), which
-                #                         also stops the dim_customers row and
-                #                         freshly inserted orders coming back.
-                #   shipping_collected    shipping edited
-                #   gateway_fee_est       estimated from total_price, which can change
-                #   first_/last_visit_*,  replaced only by READY visit data, or
-                #   attribution_ready     while we have none ready yet. So a
-                #                         later "not ready" or empty answer never
-                #                         wipes visit data we already have, and the
-                #                         11 columns always come from ONE answer
-                #                         (never a mix of two).
-                # NOT updated on purpose: order_timestamp / order_date (fixed once
-                # placed).
-                upsert_query = """
-                INSERT INTO fact_orders (
-                    order_id, merchant_id, customer_id, order_timestamp, order_date,
-                    financial_status, gross_sales, discount_amount,
-                    tax_amount, shipping_collected, gateway_fee_est,
-                    first_visit_source, first_visit_utm_source, first_visit_utm_medium,
-                    first_visit_utm_campaign, first_visit_ad_click,
-                    last_visit_source, last_visit_utm_source, last_visit_utm_medium,
-                    last_visit_utm_campaign, last_visit_ad_click,
-                    attribution_ready
-                ) VALUES %s
-                ON CONFLICT (merchant_id, order_id) DO UPDATE SET
-                    customer_id = CASE
-                        WHEN fact_orders.customer_id IS NULL THEN NULL
-                        ELSE EXCLUDED.customer_id
-                    END,
-                    financial_status = EXCLUDED.financial_status,
-                    gross_sales = EXCLUDED.gross_sales,
-                    discount_amount = EXCLUDED.discount_amount,
-                    tax_amount = EXCLUDED.tax_amount,
-                    shipping_collected = EXCLUDED.shipping_collected,
-                    gateway_fee_est = EXCLUDED.gateway_fee_est,
-                    -- Take the new visit data if it is ready, or if ours is not.
-                    first_visit_source = CASE WHEN EXCLUDED.attribution_ready IS TRUE OR fact_orders.attribution_ready IS NOT TRUE THEN EXCLUDED.first_visit_source ELSE fact_orders.first_visit_source END,
-                    first_visit_utm_source = CASE WHEN EXCLUDED.attribution_ready IS TRUE OR fact_orders.attribution_ready IS NOT TRUE THEN EXCLUDED.first_visit_utm_source ELSE fact_orders.first_visit_utm_source END,
-                    first_visit_utm_medium = CASE WHEN EXCLUDED.attribution_ready IS TRUE OR fact_orders.attribution_ready IS NOT TRUE THEN EXCLUDED.first_visit_utm_medium ELSE fact_orders.first_visit_utm_medium END,
-                    first_visit_utm_campaign = CASE WHEN EXCLUDED.attribution_ready IS TRUE OR fact_orders.attribution_ready IS NOT TRUE THEN EXCLUDED.first_visit_utm_campaign ELSE fact_orders.first_visit_utm_campaign END,
-                    first_visit_ad_click = CASE WHEN EXCLUDED.attribution_ready IS TRUE OR fact_orders.attribution_ready IS NOT TRUE THEN EXCLUDED.first_visit_ad_click ELSE fact_orders.first_visit_ad_click END,
-                    last_visit_source = CASE WHEN EXCLUDED.attribution_ready IS TRUE OR fact_orders.attribution_ready IS NOT TRUE THEN EXCLUDED.last_visit_source ELSE fact_orders.last_visit_source END,
-                    last_visit_utm_source = CASE WHEN EXCLUDED.attribution_ready IS TRUE OR fact_orders.attribution_ready IS NOT TRUE THEN EXCLUDED.last_visit_utm_source ELSE fact_orders.last_visit_utm_source END,
-                    last_visit_utm_medium = CASE WHEN EXCLUDED.attribution_ready IS TRUE OR fact_orders.attribution_ready IS NOT TRUE THEN EXCLUDED.last_visit_utm_medium ELSE fact_orders.last_visit_utm_medium END,
-                    last_visit_utm_campaign = CASE WHEN EXCLUDED.attribution_ready IS TRUE OR fact_orders.attribution_ready IS NOT TRUE THEN EXCLUDED.last_visit_utm_campaign ELSE fact_orders.last_visit_utm_campaign END,
-                    last_visit_ad_click = CASE WHEN EXCLUDED.attribution_ready IS TRUE OR fact_orders.attribution_ready IS NOT TRUE THEN EXCLUDED.last_visit_ad_click ELSE fact_orders.last_visit_ad_click END,
-                    attribution_ready = CASE WHEN EXCLUDED.attribution_ready IS TRUE OR fact_orders.attribution_ready IS NOT TRUE THEN EXCLUDED.attribution_ready ELSE fact_orders.attribution_ready END;
-                """
-                if order_records:   # a page can hold only test orders
-                    execute_values(cur, upsert_query, order_records)
-
-                # 3. Refunds after their orders (the foreign key needs the order row).
-                # Same transaction, so a page's orders and refunds commit together.
-                # NOT updated on purpose: refund_timestamp / refund_date. Like
-                # order_date, a refund's day is fixed once loaded, so a closed
-                # month never changes (e.g. after a store time zone change).
-                if refund_rows:
-                    refund_upsert = """
-                    INSERT INTO fact_refunds (
-                        refund_id, merchant_id, order_id, refund_timestamp, refund_date,
-                        refund_amount, note
+                    # 2. Orders. The conflict target is the composite tenant key
+                    #    (merchant_id, order_id), matching the primary key.
+                    #
+                    # When an order we already have comes back, overwrite every column
+                    # that can change after the order was placed:
+                    #   financial_status      paid -> partially_refunded -> refunded
+                    #   gross/discount/tax    order edits
+                    #   customer_id           moved to another customer, or removed.
+                    #                         RULE: once OUR row has no customer
+                    #                         (customer_id NULL), it stays NULL. NULL
+                    #                         in our table means "guest" or "customer
+                    #                         deleted here" (ON DELETE SET NULL,
+                    #                         customers/redact), and we cannot tell the
+                    #                         two apart, so Shopify must never fill it
+                    #                         back in: that would silently undo a
+                    #                         deletion (sql/tables.sql, README).
+                    #                         Accepted cost: a guest order that later
+                    #                         gets a customer attached in Shopify stays
+                    #                         a guest order here. A permanent rule,
+                    #                         independent of the do-not-restore list
+                    #                         (docs/todo.md "Redact requests"), which
+                    #                         also stops the dim_customers row and
+                    #                         freshly inserted orders coming back.
+                    #   shipping_collected    shipping edited
+                    #   gateway_fee_est       estimated from total_price, which can change
+                    #   first_/last_visit_*,  replaced only by READY visit data, or
+                    #   attribution_ready     while we have none ready yet. So a
+                    #                         later "not ready" or empty answer never
+                    #                         wipes visit data we already have, and the
+                    #                         11 columns always come from ONE answer
+                    #                         (never a mix of two).
+                    # NOT updated on purpose: order_timestamp / order_date (fixed once
+                    # placed).
+                    upsert_query = """
+                    INSERT INTO fact_orders (
+                        order_id, merchant_id, customer_id, order_timestamp, order_date,
+                        financial_status, gross_sales, discount_amount,
+                        tax_amount, shipping_collected, gateway_fee_est,
+                        first_visit_source, first_visit_utm_source, first_visit_utm_medium,
+                        first_visit_utm_campaign, first_visit_ad_click,
+                        last_visit_source, last_visit_utm_source, last_visit_utm_medium,
+                        last_visit_utm_campaign, last_visit_ad_click,
+                        attribution_ready
                     ) VALUES %s
-                    ON CONFLICT (merchant_id, refund_id) DO UPDATE SET
-                        refund_amount = EXCLUDED.refund_amount,
-                        note = EXCLUDED.note;
+                    ON CONFLICT (merchant_id, order_id) DO UPDATE SET
+                        customer_id = CASE
+                            WHEN fact_orders.customer_id IS NULL THEN NULL
+                            ELSE EXCLUDED.customer_id
+                        END,
+                        financial_status = EXCLUDED.financial_status,
+                        gross_sales = EXCLUDED.gross_sales,
+                        discount_amount = EXCLUDED.discount_amount,
+                        tax_amount = EXCLUDED.tax_amount,
+                        shipping_collected = EXCLUDED.shipping_collected,
+                        gateway_fee_est = EXCLUDED.gateway_fee_est,
+                        -- Take the new visit data if it is ready, or if ours is not.
+                        first_visit_source = CASE WHEN EXCLUDED.attribution_ready IS TRUE OR fact_orders.attribution_ready IS NOT TRUE THEN EXCLUDED.first_visit_source ELSE fact_orders.first_visit_source END,
+                        first_visit_utm_source = CASE WHEN EXCLUDED.attribution_ready IS TRUE OR fact_orders.attribution_ready IS NOT TRUE THEN EXCLUDED.first_visit_utm_source ELSE fact_orders.first_visit_utm_source END,
+                        first_visit_utm_medium = CASE WHEN EXCLUDED.attribution_ready IS TRUE OR fact_orders.attribution_ready IS NOT TRUE THEN EXCLUDED.first_visit_utm_medium ELSE fact_orders.first_visit_utm_medium END,
+                        first_visit_utm_campaign = CASE WHEN EXCLUDED.attribution_ready IS TRUE OR fact_orders.attribution_ready IS NOT TRUE THEN EXCLUDED.first_visit_utm_campaign ELSE fact_orders.first_visit_utm_campaign END,
+                        first_visit_ad_click = CASE WHEN EXCLUDED.attribution_ready IS TRUE OR fact_orders.attribution_ready IS NOT TRUE THEN EXCLUDED.first_visit_ad_click ELSE fact_orders.first_visit_ad_click END,
+                        last_visit_source = CASE WHEN EXCLUDED.attribution_ready IS TRUE OR fact_orders.attribution_ready IS NOT TRUE THEN EXCLUDED.last_visit_source ELSE fact_orders.last_visit_source END,
+                        last_visit_utm_source = CASE WHEN EXCLUDED.attribution_ready IS TRUE OR fact_orders.attribution_ready IS NOT TRUE THEN EXCLUDED.last_visit_utm_source ELSE fact_orders.last_visit_utm_source END,
+                        last_visit_utm_medium = CASE WHEN EXCLUDED.attribution_ready IS TRUE OR fact_orders.attribution_ready IS NOT TRUE THEN EXCLUDED.last_visit_utm_medium ELSE fact_orders.last_visit_utm_medium END,
+                        last_visit_utm_campaign = CASE WHEN EXCLUDED.attribution_ready IS TRUE OR fact_orders.attribution_ready IS NOT TRUE THEN EXCLUDED.last_visit_utm_campaign ELSE fact_orders.last_visit_utm_campaign END,
+                        last_visit_ad_click = CASE WHEN EXCLUDED.attribution_ready IS TRUE OR fact_orders.attribution_ready IS NOT TRUE THEN EXCLUDED.last_visit_ad_click ELSE fact_orders.last_visit_ad_click END,
+                        attribution_ready = CASE WHEN EXCLUDED.attribution_ready IS TRUE OR fact_orders.attribution_ready IS NOT TRUE THEN EXCLUDED.attribution_ready ELSE fact_orders.attribution_ready END;
                     """
-                    execute_values(cur, refund_upsert, refund_rows)
-                conn.commit()
-                pages_committed += 1
-                orders_committed += len(order_records)
+                    if order_records:   # a page can hold only test orders
+                        execute_values(cur, upsert_query, order_records)
 
-                # Next page: GraphQL hands back a bookmark (endCursor) for where
-                # this page ended; sending it as "after" gets the next one.
-                info = connection.get("pageInfo") or {}
-                if not info.get("hasNextPage"):
-                    break
-                variables["after"] = info["endCursor"]
+                    # 3. Refunds after their orders (the foreign key needs the order row).
+                    # Same transaction, so a page's orders and refunds commit together.
+                    # NOT updated on purpose: refund_timestamp / refund_date. Like
+                    # order_date, a refund's day is fixed once loaded, so a closed
+                    # month never changes (e.g. after a store time zone change).
+                    if refund_rows:
+                        refund_upsert = """
+                        INSERT INTO fact_refunds (
+                            refund_id, merchant_id, order_id, refund_timestamp, refund_date,
+                            refund_amount, note
+                        ) VALUES %s
+                        ON CONFLICT (merchant_id, refund_id) DO UPDATE SET
+                            refund_amount = EXCLUDED.refund_amount,
+                            note = EXCLUDED.note;
+                        """
+                        execute_values(cur, refund_upsert, refund_rows)
+                    conn.commit()
+                    pages_committed += 1
+                    orders_committed += len(order_records)
+                    orders_seen.update(record[0] for record in order_records)
+
+                    # Next page: GraphQL hands back a bookmark (endCursor) for where
+                    # this page ended; sending it as "after" gets the next one.
+                    info = connection.get("pageInfo") or {}
+                    if not info.get("hasNextPage"):
+                        break
+                    variables["after"] = info["endCursor"]
+
+                if history_needed:
+                    if window_orders >= MAX_ORDERS_PER_WINDOW and kind == "month":
+                        # Shopify may have stopped paging: load the month again,
+                        # one day at a time, right after this window.
+                        days = day_windows(window, datetime.now(timezone.utc))
+                        windows[position:position] = [(d, "day") for d in days]
+                        print(f"[shopify] merchant {merchant_id}: window {window!r} returned "
+                              f"{window_orders} orders (Shopify's limit); loading it again "
+                              f"in {len(days)} day window(s).")
+                    elif window_orders >= MAX_ORDERS_PER_WINDOW and kind == "day":
+                        # Even one day is too big: the history may be incomplete,
+                        # so it must NOT be marked loaded.
+                        history_truncated = True
+                        print(f"[shopify] WARNING merchant {merchant_id}: day window "
+                              f"{window!r} returned {window_orders} orders; Shopify may "
+                              "have cut it off, so the history is NOT marked as loaded "
+                              "(docs/todo.md, bulk export).")
+                    progress = ""
+                    if kind == "month":
+                        # "month 12 of 36, ~4 min left": a long first sync of
+                        # an old store should not look stuck in the logs.
+                        months_done += 1
+                        per_month = (time.monotonic() - history_started) / months_done
+                        left = per_month * (months_total - months_done) / 60
+                        progress = f" (month {months_done} of {months_total}, ~{left:.0f} min left)"
+                    print(f"[shopify]   {window or 'all orders'}: "
+                          f"{orders_committed - loaded_before} loaded, "
+                          f"{test_orders_skipped - skipped_before} test order(s) skipped"
+                          f"{progress}")
+
+                if history_needed and not history_planned:
+                    # The recent window is loaded (and committed): now plan the
+                    # months. Any problem here (missing permission, Shopify
+                    # error, no opening date) only postpones the history.
+                    history_planned = True
+                    try:
+                        months = full_history_windows(merchant_id)
+                    except Exception as error:      # noqa: BLE001 (warn, keep daily data)
+                        print(f"[shopify] WARNING merchant {merchant_id}: could not plan the "
+                              f"history load ({error}); it stays pending for the next run.")
+                        months = None
+                    if months is None:
+                        history_pending = True
+                    else:
+                        full_history = True
+                        windows.extend((m, "month") for m in months)
+                        months_total, history_started = len(months), time.monotonic()
+                        print(f"[shopify] merchant {merchant_id}: first sync, loading the "
+                              f"whole order history in {len(months)} monthly window(s).")
+
+            if full_history and not history_truncated:
+                # Only after EVERY window succeeded (a failure above skips this)
+                # and none was cut off: the next run loads the history again
+                # otherwise (safe: upserts).
+                cur.execute("UPDATE dim_merchants SET history_loaded_at = now() "
+                            "WHERE merchant_id = %s", (merchant_id,))
+                conn.commit()
     except Exception:
         # Roll back the failing page (its customers, orders and refunds) so the
         # connection is not left in an aborted transaction. Earlier pages are
@@ -1033,7 +1280,11 @@ def extract_and_load_orders(days_back=7):
 
     print(
         f"[shopify] sync complete for merchant {merchant_id}: {pages_committed} page(s), "
-        f"{orders_committed} orders (last {days_back} days); "
+        f"{len(orders_seen)} orders "
+        f"(last {days_back} days"
+        f"{' + whole history' if full_history else ''}"
+        f"{'; history NOT loaded, see warning above' if history_pending else ''}"
+        f"{'; history possibly cut off, NOT marked loaded' if history_truncated else ''}); "
         f"{test_orders_skipped} test order(s) skipped."
     )
 

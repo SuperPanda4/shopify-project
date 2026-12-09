@@ -151,9 +151,13 @@ def db():
         cur.execute("SELECT count(*) FROM dim_merchants WHERE merchant_id = %s", (M,))
         if cur.fetchone()[0]:
             pytest.fail(f"merchant id {M} already exists on the test DB; pick another id.")
+        # history_loaded_at set: these runs are the DAILY sync (orders changed
+        # recently). With NULL the sync would first load the whole history
+        # (tested offline in test_extract_shopify.py).
         cur.execute(
-            "INSERT INTO dim_merchants (merchant_id, store_name, myshopify_domain, currency, timezone)"
-            " VALUES (%s, 'Sync DB test', 'sync-db-test.myshopify.com', 'EUR', 'Europe/Athens')",
+            "INSERT INTO dim_merchants (merchant_id, store_name, myshopify_domain, currency,"
+            " timezone, history_loaded_at)"
+            " VALUES (%s, 'Sync DB test', 'sync-db-test.myshopify.com', 'EUR', 'Europe/Athens', now())",
             (M,),
         )
         yield conn
