@@ -27,6 +27,45 @@ fake = Faker()
 # missing, the seed stops (docs/rules.md section 1).
 TEST_DATABASE_URL = os.getenv("TEST_DATABASE_URL")
 
+# Google Ads campaign of the seed (spend rows in section 5). Its id is also
+# the orders' utm_campaign, because the Google tracking template we tell
+# merchants to use sends the campaign id ({campaignid}), not its name.
+GOOGLE_CAMPAIGN_ID = "CAMP03"
+
+
+def pick_visit(merchant_id, store_name):
+    """Fake 'last visit before the order' for one seed order.
+
+    Returns (source, utm_source, utm_medium, utm_campaign, attribution_ready),
+    the raw values Shopify's customerJourneySummary gives (see the visit
+    columns in sql/tables.sql). view_channel_summary turns them into a
+    channel; the comment after each kind says which one it should land in,
+    so the seed covers every rule of that view:
+      - tagged ads              -> Google / Meta / TikTok
+      - unpaid visits and ads
+        without UTM tags        -> Other
+      - no visit data, or data
+        Shopify hasn't finished -> Unknown
+    """
+    kinds = [
+        # (weight, source, utm_source, utm_medium, utm_campaign, ready)
+        (22, "Google", "google", "cpc", GOOGLE_CAMPAIGN_ID, True),          # Google
+        (25, "Facebook", "facebook", "paid",
+         f"{store_name} - Retargeting & Lookalike", True),                   # Meta
+        (15, "Google", None, None, None, True),                              # Other: unpaid search
+        (10, "Klaviyo", "klaviyo", "email", "Weekly newsletter", True),     # Other: email
+        (13, "direct", None, None, None, True),                              # Other: typed address
+        (5, "Facebook", None, None, None, True),                             # Other: ad without UTM tags
+        (7, None, None, None, None, None),                                   # Unknown: no visit data
+        (3, None, None, None, None, False),                                  # Unknown: not ready yet
+    ]
+    # Merchant 1002 also runs TikTok ads (its CAD account, section 5), so
+    # some of its orders come from tagged TikTok links.
+    if merchant_id == 1002:
+        kinds.append((6, "TikTok", "tiktok", "paid", "Spark Ads", True))   # TikTok
+    weights = [k[0] for k in kinds]
+    return random.choices(kinds, weights=weights)[0][1:]
+
 
 def setup_and_seed_database():
     if not TEST_DATABASE_URL:
@@ -146,6 +185,14 @@ def seed(conn):
             )[0]
             order_id = int(f"{merchant_id}{order_suffix}")
 
+            # Where the buyer came from. The seed fakes a single visit, so
+            # the first visit (what found the buyer) is the same as the last
+            # (what closed the sale). No ad click id: Shopify drops the
+            # landing page's query string, so real orders almost never have
+            # one either (see R__view_channel_summary.sql).
+            source, utm_source, utm_medium, utm_campaign, ready = pick_visit(merchant_id, store_name)
+            visit = (source, utm_source, utm_medium, utm_campaign, None)
+
             orders.append((
                 order_id,
                 merchant_id,
@@ -160,6 +207,9 @@ def seed(conn):
                 shipping_cost,
                 cogs_total,
                 gateway_fee,
+                *visit,   # first_visit_* (5 columns)
+                *visit,   # last_visit_*  (5 columns)
+                ready,    # attribution_ready
             ))
 
             # Refunds are their own rows, dated when the money went back
@@ -196,11 +246,27 @@ def seed(conn):
             INSERT INTO fact_orders (
                 order_id, merchant_id, customer_id, order_timestamp, order_date, financial_status,
                 gross_sales, discount_amount, tax_amount, shipping_collected,
-                shipping_cost, cogs_total, gateway_fee_est
+                shipping_cost, cogs_total, gateway_fee_est,
+                first_visit_source, first_visit_utm_source, first_visit_utm_medium,
+                first_visit_utm_campaign, first_visit_ad_click,
+                last_visit_source, last_visit_utm_source, last_visit_utm_medium,
+                last_visit_utm_campaign, last_visit_ad_click,
+                attribution_ready
             )
             VALUES %s
             ON CONFLICT (merchant_id, order_id) DO UPDATE SET
-                financial_status = EXCLUDED.financial_status;
+                financial_status = EXCLUDED.financial_status,
+                first_visit_source = EXCLUDED.first_visit_source,
+                first_visit_utm_source = EXCLUDED.first_visit_utm_source,
+                first_visit_utm_medium = EXCLUDED.first_visit_utm_medium,
+                first_visit_utm_campaign = EXCLUDED.first_visit_utm_campaign,
+                first_visit_ad_click = EXCLUDED.first_visit_ad_click,
+                last_visit_source = EXCLUDED.last_visit_source,
+                last_visit_utm_source = EXCLUDED.last_visit_utm_source,
+                last_visit_utm_medium = EXCLUDED.last_visit_utm_medium,
+                last_visit_utm_campaign = EXCLUDED.last_visit_utm_campaign,
+                last_visit_ad_click = EXCLUDED.last_visit_ad_click,
+                attribution_ready = EXCLUDED.attribution_ready;
             """,
             orders
         )
@@ -292,6 +358,29 @@ def seed(conn):
                 meta_rev
             ))
 
+            # Google Ads search campaign, billed in the shop's currency, so
+            # the Google row of view_channel_summary gets spend to set
+            # against its tagged orders (MER, CAC, cost per order).
+            # spend_id follows etl/ad_spend.py: <merchant>_<channel>_<date>_<campaign>.
+            google_spend = round(random.uniform(30.0, 110.0), 2)
+            google_impr = int(google_spend * random.uniform(40, 60))
+            google_clicks = int(google_impr * 0.04)
+            google_conv = int(google_clicks * 0.05)
+            ad_spend.append((
+                f"{merchant_id}_Google_{spend_date}_{GOOGLE_CAMPAIGN_ID}",
+                merchant_id,
+                spend_date,
+                "Google",
+                GOOGLE_CAMPAIGN_ID,
+                f"{store_name} - Search",
+                google_spend,
+                currency,
+                google_impr,
+                google_clicks,
+                google_conv,  # meta_reported_* hold every platform's numbers
+                round(google_conv * random.uniform(40.0, 80.0), 2),
+            ))
+
             # Merchant 1002 also runs a small TikTok account billed in CAD,
             # so the test DB exercises the foreign-currency path of
             # view_daily_summary (shown in foreign_ad_spend, not netted).
@@ -333,7 +422,9 @@ def seed(conn):
 
     conn.commit()
     cur.close()
-    print("✅ Seed completed successfully with multi-tenant isolation and ON CONFLICT upsert rules.")
+    # Plain text only: a Windows console (cp1253 etc.) can't print emoji and
+    # would crash here, after the commit, making a good run look failed.
+    print("Seed completed successfully with multi-tenant isolation and ON CONFLICT upsert rules.")
 
 if __name__ == "__main__":
     setup_and_seed_database()
