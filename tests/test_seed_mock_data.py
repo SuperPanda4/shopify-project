@@ -31,9 +31,15 @@ DRAWS = 2000
 
 def draw(merchant_id):
     """DRAWS visits for one merchant, from a fixed random seed so a failure
-    can be reproduced (the seed script itself uses the global `random`)."""
-    random.seed(merchant_id)
-    return [pick_visit(merchant_id, "Test Shop") for _ in range(DRAWS)]
+    can be reproduced (the seed script itself uses the global `random`).
+    The generator's state is put back afterwards, so tests that run later
+    don't inherit a fixed "random" stream."""
+    state = random.getstate()
+    try:
+        random.seed(merchant_id)
+        return [pick_visit(merchant_id, "Test Shop") for _ in range(DRAWS)]
+    finally:
+        random.setstate(state)
 
 
 @pytest.mark.parametrize("merchant_id", [1001, 1002])
@@ -57,14 +63,19 @@ def test_every_visit_has_a_valid_shape(merchant_id):
 def test_every_kind_shows_up(merchant_id):
     """Each visit kind is drawn at least once, so the seed really covers
     every channel rule (tagged ads, unpaid visits, untagged ad, no data)."""
-    seen = {(utm_source, utm_medium, ready) for _, utm_source, utm_medium, _, ready in draw(merchant_id)}
+    # Shopify's source label is part of the key: without it the three
+    # untagged "Other" kinds would all look the same.
+    seen = {(source, utm_source, utm_medium, ready)
+            for source, utm_source, utm_medium, _, ready in draw(merchant_id)}
     expected = {
-        ("google", "cpc", True),       # Google ad
-        ("facebook", "paid", True),    # Meta ad
-        ("klaviyo", "email", True),    # email -> Other
-        (None, None, True),            # unpaid search, direct, untagged ad -> Other
-        (None, None, None),            # no visit data -> Unknown
-        (None, None, False),           # not ready yet -> Unknown
+        ("Google", "google", "cpc", True),        # Google ad
+        ("Facebook", "facebook", "paid", True),   # Meta ad
+        ("Klaviyo", "klaviyo", "email", True),    # email -> Other
+        ("Google", None, None, True),             # unpaid search -> Other
+        ("direct", None, None, True),             # typed address -> Other
+        ("Facebook", None, None, True),           # ad without UTM tags -> Other
+        (None, None, None, None),                 # no visit data -> Unknown
+        (None, None, None, False),                # not ready yet -> Unknown
     }
     assert expected <= seen
 
