@@ -124,21 +124,44 @@ def test_same_inputs_give_the_same_rows():
     assert fake_ad_spend(1002, "Test Shop", "USD", NY, NOW) == fake_ad_spend(1002, "Test Shop", "USD", NY, NOW)
 
 
-def test_a_later_run_keeps_earlier_orders_unchanged():
-    # Six hours later: every order the first run wrote is written again with
-    # the same id and amounts, except fields that time is allowed to change
-    # (a refund that has now happened turns 'paid' into a refund status).
-    # New orders may appear (today went on); none disappear, except ones
-    # that dropped out of the SEED_DAYS window, which here (same day) is none.
+# Later the same day, and the next day (as the nightly job does): the shop
+# day changes, so anything keyed to "days back from today" would show up.
+LATER = [timedelta(hours=6), timedelta(days=1)]
+
+
+@pytest.mark.parametrize("later", LATER)
+def test_a_later_run_keeps_earlier_orders_unchanged(later):
+    # Every order the first run wrote is written again with the same id and
+    # amounts, except what time is allowed to change (a refund that has now
+    # happened turns 'paid' into a refund status). New orders may appear;
+    # the only ones that may disappear are from the oldest day, which
+    # dropped out of the SEED_DAYS window.
     _, first, _, _ = orders_at(NOW)
-    _, later, _, _ = orders_at(NOW + timedelta(hours=6))
-    later_by_id = {row[0]: row for row in later}
+    _, again_all, _, _ = orders_at(NOW + later)
+    again_by_id = {row[0]: row for row in again_all}
+    oldest_kept = min(row[4] for row in again_all)
     for row in first:
-        again = later_by_id[row[0]]
+        if row[0] not in again_by_id:
+            assert row[4] < oldest_kept   # dropped out of the window
+            continue
+        again = again_by_id[row[0]]
         assert again[:5] == row[:5]       # id, shop, customer, time, date
         assert again[6:] == row[6:]       # amounts, visit data
         assert row[5] == again[5] or row[5] == "paid"
-    assert len(later) >= len(first)
+
+
+@pytest.mark.parametrize("later", LATER)
+def test_a_later_run_keeps_earlier_ad_spend_unchanged(later):
+    # Same for ad spend, compared by spend_id on the dates both runs cover.
+    # Also guards the TikTok days: they are fixed calendar days, so a later
+    # run neither moves them nor adds TikTok rows to other days.
+    first = {r[0]: r for r in fake_ad_spend(1002, "Test Shop", "USD", NY, NOW)}
+    again = {r[0]: r for r in fake_ad_spend(1002, "Test Shop", "USD", NY, NOW + later)}
+    shared_dates = {r[2] for r in first.values()} & {r[2] for r in again.values()}
+    in_first = {k for k, r in first.items() if r[2] in shared_dates}
+    in_again = {k for k, r in again.items() if r[2] in shared_dates}
+    assert in_first == in_again
+    assert all(first[k] == again[k] for k in in_first)
 
 
 @pytest.mark.parametrize("merchant_id", [1001, 1002])

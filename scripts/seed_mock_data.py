@@ -262,9 +262,13 @@ def fake_ad_spend(merchant_id, store_name, currency, shop_tz, now):
             ("Google", GOOGLE_CAMPAIGN_ID, f"{store_name} - Search",
              (30.0, 110.0), (40, 60), 0.04, 0.05, (40.0, 80.0), currency),
         ]
-        # TikTok in CAD, every third day: shown in foreign_ad_spend, never
-        # netted against sales (no currency conversion yet).
-        if merchant_id == TIKTOK_MERCHANT_ID and days_back % 3 == 0:
+        # TikTok in CAD, every third CALENDAR day: shown in foreign_ad_spend,
+        # never netted against sales (no currency conversion yet). Keyed to
+        # the date itself, not to days_back: counting back from today would
+        # pick other days on every run, and since the upsert never deletes,
+        # every day would end up with a TikTok row. Drawn after Meta and
+        # Google, so their numbers don't depend on it.
+        if merchant_id == TIKTOK_MERCHANT_ID and spend_date.toordinal() % 3 == 0:
             campaigns.append(("TikTok", TIKTOK_CAMPAIGN_ID, tiktok_campaign_name(store_name),
                               (15.0, 40.0), (280, 320), 0.013, 0.0, (0.0, 0.0), "CAD"))
         for channel, campaign_id, name, spend_range, impr_range, ctr, cvr, rev_range, cur in campaigns:
@@ -348,6 +352,9 @@ def seed(conn):
             INSERT INTO dim_products (variant_id, merchant_id, product_id, title, sku, retail_price, cogs)
             VALUES %s
             ON CONFLICT (merchant_id, variant_id) DO UPDATE SET
+                product_id = EXCLUDED.product_id,
+                title = EXCLUDED.title,
+                sku = EXCLUDED.sku,
                 retail_price = EXCLUDED.retail_price,
                 cogs = EXCLUDED.cogs;
             """,
@@ -377,6 +384,10 @@ def seed(conn):
 
         # Re-running updates EVERY column of an existing order, so a changed
         # seed rule (amounts, dates, visit) reaches the rows already written.
+        # Upserts never delete, though: a row a changed rule STOPS producing
+        # (an order that now has 2 line items instead of 3, a refund the rule
+        # dropped) stays behind. After such a change, clean the seed shops'
+        # rows on the test DB before the next run.
         execute_values(
             cur,
             """
