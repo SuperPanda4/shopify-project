@@ -168,7 +168,6 @@ def fake_orders(merchant_id, store_name, shop_tz, now, products):
             # drawing would shift the next orders' numbers between runs.
             order_ts = (day_start + timedelta(seconds=rng.randint(0, 86399))).astimezone(timezone.utc)
             customer_number = rng.randint(1, CUSTOMER_POOL)
-            retail = round(rng.uniform(30.0, 160.0), 2)
             status = rng.choices(["paid", "partially_refunded", "refunded"], weights=[0.86, 0.06, 0.08])[0]
             refund_ts = order_ts + timedelta(days=rng.randint(1, 10), minutes=rng.randint(0, 1439))
             refund_share = rng.uniform(0.3, 0.5)
@@ -178,6 +177,11 @@ def fake_orders(merchant_id, store_name, shop_tz, now, products):
 
             if order_ts > now:
                 continue
+
+            # The order's totals are the sum of its line items, so order-level
+            # and product-level numbers agree on the test DB.
+            gross = round(sum(product[5] * quantity for product, quantity in lines), 2)
+            cogs_total = round(sum(product[6] * quantity for product, quantity in lines), 2)
 
             order_id = int(f"{merchant_id}{day:%Y%m%d}{number:03d}")
             customer_id, email_hash, country = fake_customer(merchant_id, customer_number)
@@ -198,13 +202,13 @@ def fake_orders(merchant_id, store_name, shop_tz, now, products):
                 order_ts,
                 order_ts.astimezone(shop_tz).date(),   # shop-local business date
                 status if refunded else "paid",
-                retail,                                 # gross_sales
+                gross,                                  # gross_sales
                 0.00,                                   # discount_amount
-                round(retail * 0.08, 2),                # tax_amount
+                round(gross * 0.08, 2),                 # tax_amount
                 6.00,                                   # shipping_collected
                 5.20,                                   # shipping_cost
-                round(retail * 0.32, 2),                # cogs_total
-                round(retail * 0.029 + 0.30, 2),        # gateway_fee_est
+                cogs_total,                             # cogs_total
+                round(gross * 0.029 + 0.30, 2),         # gateway_fee_est
                 *visit,                                 # first_visit_* (5 columns)
                 *visit,                                 # last_visit_*  (5 columns)
                 ready,                                  # attribution_ready
@@ -220,7 +224,7 @@ def fake_orders(merchant_id, store_name, shop_tz, now, products):
                     order_id,
                     refund_ts,
                     refund_ts.astimezone(shop_tz).date(),
-                    retail if status == "refunded" else round(retail * refund_share, 2),
+                    gross if status == "refunded" else round(gross * refund_share, 2),
                     refund_note,
                 ))
 
@@ -479,6 +483,8 @@ def seed(conn):
                 ad_spend, currency, impressions, clicks, meta_reported_conv, meta_reported_rev
             )
             VALUES %s
+            -- spend_id already contains the shop, channel, date and campaign
+            -- id, so those four columns can't differ and are not updated.
             ON CONFLICT (spend_id) DO UPDATE SET
                 campaign_name = EXCLUDED.campaign_name,
                 ad_spend = EXCLUDED.ad_spend,

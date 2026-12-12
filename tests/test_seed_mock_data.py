@@ -208,3 +208,19 @@ def test_tiktok_orders_name_the_seeded_tiktok_campaign():
     campaigns = {o[21] for o in orders if o[19] == "tiktok"}   # last_visit_utm_*
     spend_names = {r[5] for r in fake_ad_spend(1002, "Test Shop", "USD", NY, NOW) if r[3] == "TikTok"}
     assert campaigns == spend_names == {tiktok_campaign_name("Test Shop")}
+
+
+def test_order_totals_equal_their_line_items():
+    # gross_sales and cogs_total are the sums of the order's line items, so
+    # order-level and product-level views agree on the test DB.
+    products = {p[0]: p for p in fake_products(1001, "Test Shop")}
+    _, orders, _, items = orders_at(NOW)
+    gross, cogs = {}, {}
+    for line_id, _, order_id, variant_id, quantity, unit_price, unit_cogs, _, line_total in items:
+        assert line_total == round(unit_price * quantity, 2)
+        assert (unit_price, unit_cogs) == products[variant_id][5:7]
+        gross[order_id] = gross.get(order_id, 0) + unit_price * quantity
+        cogs[order_id] = cogs.get(order_id, 0) + unit_cogs * quantity
+    for o in orders:
+        assert o[6] == round(gross[o[0]], 2)    # gross_sales
+        assert o[11] == round(cogs[o[0]], 2)    # cogs_total
