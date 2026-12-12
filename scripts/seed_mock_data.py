@@ -60,9 +60,12 @@ def pick_visit(merchant_id, store_name):
         (3, None, None, None, None, False),                                  # Unknown: not ready yet
     ]
     # Merchant 1002 also runs TikTok ads (its CAD account, section 5), so
-    # some of its orders come from tagged TikTok links.
+    # some of its orders come from tagged TikTok links. utm_campaign is the
+    # campaign's full name, as TikTok's __CAMPAIGN_NAME__ sends it, the same
+    # name as the TikTok spend rows below.
     if merchant_id == 1002:
-        kinds.append((6, "TikTok", "tiktok", "paid", "Spark Ads", True))   # TikTok
+        kinds.append((6, "TikTok", "tiktok", "paid",
+                      f"{store_name} - TikTok Spark Ads (CAD account)", True))  # TikTok
     weights = [k[0] for k in kinds]
     return random.choices(kinds, weights=weights)[0][1:]
 
