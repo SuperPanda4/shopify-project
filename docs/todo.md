@@ -255,8 +255,9 @@ After launch, each becomes its own `V` file.
        per order here. Page sizes NOT changed yet. The asked cost depends
        on the query's page sizes (`ORDERS_PER_PAGE`, `LINE_ITEMS_PER_ORDER`),
        not on the orders: 62 for a page of 3 and for a page of 8. Only the
-       used cost depends on the data, and it counts against the refill
-       rate, not the 1,000 cap per query. So try `ORDERS_PER_PAGE = 50` on
+       used cost depends on the data: it is taken from the store's points
+       budget, which refills 100 points per second; 1,000 is the most a
+       single query may ASK (reserve). So try `ORDERS_PER_PAGE = 50` on
        the dev store, note the asked cost, then fix the comment in
        `extract_shopify.py` (far fewer requests for a big history load).
        **Done 2026-12-19:** asked cost 50 orders -> 107, 100 -> 137,
@@ -676,9 +677,9 @@ decided yet. Discuss before starting the items below.
     it. Order 19070342136038 (29 Nov) became `partially_paid` after an
     edit and is no longer counted by us; expect a DIFF on 29 Nov
     explained by it (runbook B4).
-  - Still to cover: tax (the dev store has none). Refund method (original payment / store
-    credit) is not stored: it does not change any number we show; add it only if a
-    "store credit outstanding" figure is ever wanted.
+  - Still to cover: tax (the dev store has none). Refund method (original
+    payment / store credit) is not stored: it does not change any number we
+    show; add it only if a "store credit outstanding" figure is ever wanted.
 - [ ] **Automate the comparison with Shopify's report.** Two steps (today the tests run on every PR only, not nightly):
   1. **Nightly job (first):** a scheduled GitHub Actions workflow runs the
      Shopify sync and then `scripts/compare_with_shopify.py` every night.
