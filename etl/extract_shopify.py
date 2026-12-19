@@ -153,13 +153,17 @@ GATEWAY_FEE_FIXED = Decimal("0.30")
 
 
 # --- Page sizes and query cost ---------------------------------------------
-# GraphQL limits are counted in "points", not requests. Each object we ask for
-# costs about 1 point, and Shopify prices a list by its MAXIMUM size (first: N)
-# before running the query. One query may cost at most 1,000 points, and a
-# standard store refills 100 points per second.
-# Rules: https://shopify.dev/docs/apps/build/apis/graphql-admin/rate-limits
-# (plain values 0, each object 1, each list priced at its full first: N).
-# Measured on the dev store (2026-12-19), not guessed. Before running a
+# Shopify limits us in "points", not in number of requests. Before running a
+# query it reserves points based on the page sizes we ask for (not on the
+# data); one query may reserve at most 1,000. Afterwards it keeps only what
+# the query really used and gives the rest back. A standard store's budget
+# refills 100 points per second.
+# Shopify's rules: https://shopify.dev/docs/apps/build/apis/graphql-admin/rate-limits
+# Careful: a list inside a list (line items inside each order) costs far
+# less than "orders per page x line items per order". Do not size pages
+# with that sum; use the measured table below.
+# Measured on the dev store (2026-12-19), not guessed, with
+# LINE_ITEMS_PER_ORDER = 20 and MAX_REFUNDS_PER_ORDER = 10. Before running a
 # query, Shopify "reserves" points based only on the sizes we ask for (how
 # many orders per page, how many line items per order), not on what the
 # orders really contain. So the reserved amount is the same for a page of 3
@@ -364,8 +368,8 @@ def _throttle_wait(body: dict, attempt: int) -> float:
 
 # --- Pacing: wait BEFORE a request that would not fit ----------------------
 # Shopify: "regulate the rate of your requests". The sync mixes expensive
-# requests (a page of orders, ~675 points) with cheap ones (one refund's
-# items), so we remember:
+# requests (a page of 100 orders reserves ~137 points) with cheap ones (one
+# refund's items, ~19 points), so we remember:
 #   _bucket[merchant_id] = (points left, refill per second, bucket size, when)
 #                          from the last answer of that store;
 #   _asked_cost[query]   = what that kind of request asked for last time.
@@ -395,9 +399,10 @@ def _remember_cost(body: dict, query: str, merchant_id: int) -> None:
 def _pace_wait(query: str, merchant_id: int) -> float:
     """Seconds to wait before sending `query` so it fits in the bucket.
 
-    Example: 300 points were left 2 s ago, 100 refill per second -> ~500 now.
-    The next orders page asks 675 -> wait (675 - 500) / 100 = 1.75 s.
-    A refund query asking 304 -> fits, no wait. First request of a kind, or
+    Example: 50 points were left 0.5 s ago, 100 refill per second -> ~100
+    now. The next orders page asks 137 -> wait (137 - 100) / 100 = 0.37 s.
+    A refund query asking 19 -> fits, no wait. (137 and 19 are the real
+    figures measured on the dev store, 2026-12-19.) First request of a kind, or
     nothing known about the store yet -> 0 (THROTTLED retry still covers it).
     """
     asked = _asked_cost.get(query)
