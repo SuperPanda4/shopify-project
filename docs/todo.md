@@ -189,7 +189,13 @@ After launch, each becomes its own `V` file.
   it belongs to and fix the extractor, the mocks or a view where they
   differ.
 
-  **A. Set up (once)**
+  **Status 2026-12-19:** A, B1, B2, B3, B4, C1 and C3 done; C2 partly
+  done (the one-visit question cannot be tested on a password-protected
+  dev store); B5 and C4 not started. Each step below says what is still
+  open.
+
+  **A. Set up (once)** ✅ Done 2026-11-23 (merchant 2001; `read_reports`
+  for C3 on 2026-11-29, `read_all_orders` on 2026-12-06).
   1. Create a free development store from a Shopify Partner / Dev Dashboard
      account (test orders there cost nothing).
   2. Create the app for that one store **in the Dev Dashboard** (Shopify's
@@ -217,33 +223,103 @@ After launch, each becomes its own `V` file.
      Open some through links you build yourself, e.g.
      `https://<shop>/?utm_source=facebook&utm_medium=paid&utm_campaign=t1`,
      `...?gclid=test123`, `...?fbclid=test456`, and one by typing the address.
+     ✅ **Done.** Orders #1001–#1014 (2026-11-23 to 2026-11-29): customer
+     account, discount (Olga's order) and the UTM / gclid links.
+     Order #1019 (2026-12-19, "order A"): guest checkout WITH an email,
+     Express shipping, link `?utm_source=facebook&utm_medium=paid&utm_campaign=onevisit`.
+     How to place a REAL (non-test) order on the dev store: storefront
+     checkout in a private window, US address (the store's markets are US
+     and Canada only), payment "Cash on Delivery", then in the admin
+     "Collect payment -> Mark as paid". The test card (Bogus Gateway) makes a
+     test order, which the sync skips. Do NOT use a draft order from the
+     admin: staff attach its customer by hand and it has no visit data.
+     Shipping: Express $15 arrived as `shipping_collected` = 13.98, the
+     shop-currency (EUR) amount Shopify shows on the order.
   2. `python -m etl.extract_shopify`, then check `dim_customers`,
      `fact_orders`, `fact_refunds`: right local dates, amounts, statuses?
      Does the guest WITH an email arrive with a customer id (Shopify creates
      a profile for it)? Note the printed `query cost` lines (tune
      `ORDERS_PER_PAGE` / `LINE_ITEMS_PER_ORDER` if a page gets near 1,000).
+     ✅ **Done.** Dates, amounts and statuses checked with
+     `scripts/compare_with_shopify.py` (23 Nov, 29 Nov, 5 Dec: all OK or
+     explained).
+     - **Guest with an email (2026-12-19):** order #1019 arrived WITH a
+       customer id and a new `dim_customers` row (Shopify creates a profile
+       for the email). So such guests count in `new_customers` and CAC;
+       only orders with no email at all stay guests (`customer_id` NULL).
+     - **Query cost (2026-12-19, 19 orders incl. test ones):** a page of 8
+       orders asked for 62 points and used 45-46; a page of 3 asked 62 and
+       used 17-18; each refund lookup (query 3) asked 19 and used 10-15;
+       store settings 1. Our estimate in `extract_shopify.py` ("~715 of the
+       1,000 cap") is about 11x too high: Shopify charges roughly 8 points
+       per order here. Page sizes NOT changed yet: the dev store's orders
+       have only 1-2 line items. Before raising `ORDERS_PER_PAGE` (e.g. to
+       50-100, i.e. far fewer requests for a big history load), check the
+       asked cost on a store with large orders, then fix the comment.
   3. Refund part of an order in the admin, run again: does the order come
      back (does its `updatedAt` change on a refund)? One new
      `fact_refunds` row, status updated, nothing duplicated?
+     ✅ **Done 2026-12-05:** two refunds of 29 Nov orders (#1014 and Olga's
+     order) were picked up by the next sync, so a refund does change the
+     order's `updatedAt`. Each landed as its own row on 5 Dec, 29 Nov
+     unchanged, compare all OK. Found and fixed the typed-amount refund bug
+     (`REFUND_DISCREPANCY`, see "Refund detail").
   4. Edit an order's shipping or customer, run again: refreshed?
+     ✅ **Done 2026-12-19** on order 19070342136038 (paid, 729.95): in the
+     admin the customer was changed (Kate test -> Bob test) and a product
+     added with "Edit" (Ski wax 49.95, extra amount NOT collected). After
+     one sync: `customer_id` 31508701577446 -> 31474462851302,
+     `gross_sales` 729.95 -> 779.90, `financial_status` paid ->
+     `partially_paid`. Finding: a `partially_paid` order is left out of our
+     sales until the rest is paid (same rule as unpaid orders: we count
+     money received), while Shopify's report probably still counts it. Say
+     so on the merchant page; check it with `compare_with_shopify.py` for
+     29 Nov (expect a DIFF explained by this order).
+     Note: the first try edited a TEST order (Ivan test), which never
+     reaches our database; pick real orders for these checks.
   5. Redaction: create a customer with an order, delete the customer /
      request data erasure, change the order (add a tag), run again. Is the
      `customer` object still in the order, or null? (Decides whether the
      do-not-restore list in "Redact requests" is enough on its own.)
+     ❌ **Not done yet.** Most important open step before launch: the
+     answer shapes the redact handler.
 
   **C. Visit data and reports**
   1. For the link orders of B1: what do `source`, the UTM tags,
      `*_ad_click` and `attribution_ready` hold? Which channel does
      `view_channel_summary` show? Do test orders get visit data at all
      (Shopify's docs leave test orders out of one journey field)?
+     ✅ **Done 2026-11-29:** UTM tags arrive and set the channel; click ids
+     never arrive (Shopify drops the query string from `landingPage`).
+     Decided: UTMs on every ad. Details in "Channel attribution:
+     follow-ups", item 1.
   2. How long until `ready` turns true, and does the order's `updatedAt`
      change when it does? Does a one-visit order have `lastVisit` filled, or
      only `firstVisit`? If only first, add a first-visit fallback to the
      view ("Channel attribution: follow-ups").
+     🟡 **Partly done:** `ready` turns true ~5-15 min after the order
+     (2026-11-29; #1019 on 2026-12-19: false on the sync right after the
+     order, true on a sync ~15 min later, visit columns then filled).
+     - **`updatedAt` question: low stakes, left open.** The daily sync
+       re-reads every order changed in the last 30 days, and an order's own
+       creation counts, so it is re-read for 30 days anyway; visit data
+       ready after 15 minutes is always caught.
+     - **One-visit question: cannot be tested on a dev store.** #1019 was
+       meant to be one visit, but Shopify counted 2 sessions: entering the
+       store password was the first ("direct", no UTM), the tagged link the
+       second (`facebook` / `onevisit`, source label "an unknown source").
+       A dev store always has a password, so check it with the first real
+       store, or add the first-visit fallback to `view_channel_summary`
+       now (harmless if `lastVisit` is always filled).
   3. Compare our Net Sales and Orders with Shopify Analytics for the same
      days ("Compare our numbers with Shopify's own reports").
+     ✅ **Done 2026-11-29 to 2026-12-05** with
+     `scripts/compare_with_shopify.py`: all OK or explained (unpaid orders,
+     Shopify's report lagging after refunds). Shipping covered by #1019
+     (2026-12-19); tax still to cover (the dev store has no tax).
   4. Merge two customer profiles that both have orders, run again
      ("Customer profile merges").
+     ❌ **Not done yet.**
 
   Keep the dev store: re-run this list after any change to the sync or a
   view.
@@ -252,7 +328,9 @@ After launch, each becomes its own `V` file.
   against the 2026-10 schema). Still open, needs a dev store:
   - Run the sync on real orders and check the printed `query cost` lines;
     tune `ORDERS_PER_PAGE` / `LINE_ITEMS_PER_ORDER` so a page stays well
-    under 1,000 points.
+    under 1,000 points. **Checked 2026-12-19:** a page of 8 orders asks
+    62 points (far under 1,000; details in the runbook, B2). Tuning waits
+    for a store with large orders.
   - Check the stored totals against Shopify's own reports for the same days.
   - Shopify shows only the last 60 days of orders unless the app has the
     `read_all_orders` permission; request it before any backfill longer than that.
@@ -588,7 +666,11 @@ decided yet. Discuss before starting the items below.
   - 5 Dec: item refund of Olga's discounted order (656.96 = 729.95 minus
     the 72.99 discount) with the reason "Broken product": amount, day and
     `note` all right, Shopify's report matched ~5 min later.
-  - Still to cover: shipping, tax. Refund method (original payment / store
+  - 19 Dec: #1019 with Express shipping (13.98) stored as Shopify shows
+    it. Order 19070342136038 (29 Nov) became `partially_paid` after an
+    edit and is no longer counted by us; expect a DIFF on 29 Nov
+    explained by it (runbook B4).
+  - Still to cover: tax (the dev store has none). Refund method (original payment / store
     credit) is not stored: it does not change any number we show; add it only if a
     "store credit outstanding" figure is ever wanted.
 - [ ] **Automate the comparison with Shopify's report.** Two steps (today the tests run on every PR only, not nightly):
