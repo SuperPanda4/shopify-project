@@ -327,7 +327,7 @@ domain picks the store, the access token in the header proves that store
 allowed us in, and the body is a query: the "shopping list" of fields we
 want. Shopify answers with exactly those fields, for that one store.
 
-**Paging.** Orders come 10 per page (`ORDERS_PER_PAGE`). Each page ends with
+**Paging.** Orders come 100 per page (`ORDERS_PER_PAGE`). Each page ends with
 `pageInfo { hasNextPage endCursor }`: "there is more, and here is a bookmark".
 The next request sends the bookmark as `after`, until `hasNextPage` is false.
 Each page is saved (committed) on its own.
@@ -375,6 +375,10 @@ checks the full asked-for cost before running a query but gives back the
 unused part afterwards, so a list asked as `first: 100` that returns 2 items
 needs ~300 points free but uses only ~10. Every request prints its real
 cost (`query cost X (asked Y)`) so the page sizes can be tuned.
+Measured on the dev store (2026-12-19): the reserved amount depends only on
+the page sizes we ask for, not on how big the orders are, and grows slowly.
+A page of 8 orders reserved 62 points, 100 orders 137, and 250 (Shopify's
+largest page) 167, so all are far under the 1,000 limit.
 
 **Full order history.** The daily sync asks for orders *changed* in the
 last 30 days. A new merchant with 3 years of orders would then see only one

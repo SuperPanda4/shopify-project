@@ -259,6 +259,9 @@ After launch, each becomes its own `V` file.
        rate, not the 1,000 cap per query. So try `ORDERS_PER_PAGE = 50` on
        the dev store, note the asked cost, then fix the comment in
        `extract_shopify.py` (far fewer requests for a big history load).
+       **Done 2026-12-19:** asked cost 50 orders -> 107, 100 -> 137,
+       250 (Shopify's maximum) -> 167. `ORDERS_PER_PAGE` raised from 8 to
+       100 and the comment rewritten with these numbers.
   3. Refund part of an order in the admin, run again: does the order come
      back (does its `updatedAt` change on a refund)? One new
      `fact_refunds` row, status updated, nothing duplicated?
@@ -332,8 +335,8 @@ After launch, each becomes its own `V` file.
   - Run the sync on real orders and check the printed `query cost` lines;
     tune `ORDERS_PER_PAGE` / `LINE_ITEMS_PER_ORDER` so a page stays well
     under 1,000 points. **Checked 2026-12-19:** a page of 8 orders asks
-    62 points (far under 1,000; details in the runbook, B2). Next: try
-    `ORDERS_PER_PAGE = 50` on the dev store and read the asked cost.
+    62 points (far under 1,000; details in the runbook, B2). Done
+    2026-12-19: raised to 100 orders per page (asks 137 points).
   - Check the stored totals against Shopify's own reports for the same days.
   - Shopify shows only the last 60 days of orders unless the app has the
     `read_all_orders` permission; request it before any backfill longer than that.

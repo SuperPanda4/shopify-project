@@ -159,19 +159,28 @@ GATEWAY_FEE_FIXED = Decimal("0.30")
 # standard store refills 100 points per second.
 # Rules: https://shopify.dev/docs/apps/build/apis/graphql-admin/rate-limits
 # (plain values 0, each object 1, each list priced at its full first: N).
-# Our estimate per order, counting every object:
-#   order 1 + 4 money fields x 2 (MoneyBag + shopMoney)  =  9
-#   customer + defaultAddress                            =  2
-#   lineItems: ~2 + pageInfo 1 + 20 items x 3            = 63
-#   refunds: 10 x 1                                      = 10
-#   customerJourneySummary 1 + 2 visits x (1 + utm 1)    =  5
-#   total                                                ~ 89
-# 8 orders x 89 + ~3 for the orders list ~= 715 of the 1,000 cap.
-# Too far over the cap and Shopify rejects EVERY page (not retried), so keep
-# this headroom: re-add the numbers when adding a field or raising a size.
-# The real cost of every page is printed (extensions.cost): check it on the
-# dev store and tune these with real numbers.
-ORDERS_PER_PAGE = 8
+# Measured on the dev store (2026-12-19), not guessed. Before running a
+# query, Shopify "reserves" points based only on the sizes we ask for (how
+# many orders per page, how many line items per order), not on what the
+# orders really contain. So the reserved amount is the same for a page of 3
+# small orders as for a page full of big ones. It also grows much more
+# slowly than the page size:
+#   orders per page   8 -> 62 points reserved
+#                    50 -> 107
+#                   100 -> 137
+#                   250 -> 167 (250 is the most Shopify allows per page)
+# (Our old hand estimate said ~715 for 8 orders: about 11x too high.)
+# What a page REALLY uses depends on the orders (e.g. 45 for 8 small ones)
+# and comes out of the refilling budget, not the 1,000 cap per query.
+# Why 100 and not 250: 100 orders already means 12x fewer requests than 8
+# (a store with 50,000 orders: ~500 requests instead of ~6,250), and a
+# smaller page keeps each save to the database small, so a failure in the
+# middle loses less work.
+# If a page ever reserves more than 1,000, Shopify rejects EVERY page (not
+# retried). When you add a field or change a size here, run the sync once
+# and read the printed "query cost X (asked Y)" line: Y must stay well
+# under 1,000.
+ORDERS_PER_PAGE = 100
 LINE_ITEMS_PER_ORDER = 20
 # Refunds are a plain list (no "next page"). Each page asks for up to this
 # many per order (cheap, and almost every order has 0 to 2). An order that
