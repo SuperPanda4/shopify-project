@@ -327,7 +327,7 @@ domain picks the store, the access token in the header proves that store
 allowed us in, and the body is a query: the "shopping list" of fields we
 want. Shopify answers with exactly those fields, for that one store.
 
-**Paging.** Orders come 10 per page (`ORDERS_PER_PAGE`). Each page ends with
+**Paging.** Orders come 100 per page (`ORDERS_PER_PAGE`). Each page ends with
 `pageInfo { hasNextPage endCursor }`: "there is more, and here is a bookmark".
 The next request sends the bookmark as `after`, until `hasNextPage` is false.
 Each page is saved (committed) on its own.
@@ -360,8 +360,10 @@ Example: order 1001 (January, 50.00) gets a 10.00 refund on Feb 2 and a
 30.00 on 2026-03-05. Most orders have no refunds, so this costs nothing
 for them.
 
-**Points, not request counts.** Each query costs points (roughly 1 per object
-asked for; a list is priced at its maximum size). A store's bucket refills
+**Points, not request counts.** Each query costs points. Before running it,
+Shopify reserves points based on the page sizes we ask for, not on the
+data; a list inside a list (line items inside orders) costs far less than
+"orders x line items" (measured numbers below). A store's bucket refills
 at 100 points per second on a standard plan, and one query may cost at most
 1,000. When the bucket is empty Shopify still answers HTTP 200 but the
 body says `THROTTLED`; `graphql_request()` then waits exactly long enough
@@ -369,12 +371,20 @@ body says `THROTTLED`; `graphql_request()` then waits exactly long enough
 there at all, the sync checks BEFORE each request: it remembers the points
 left in the last answer and what each kind of request asked for last time,
 adds what has refilled since, and pauses only if THIS request will not fit
-(e.g. 300 left 2 s ago -> ~500 now; the next orders page asks 675 -> pauses
-1.75 s, while a refund query asking 304 goes at once). Shopify
+(e.g. 50 left 0.5 s ago -> ~100 now; the next orders page asks 137 ->
+pauses 0.37 s, while a refund query asking 19 goes at once). Shopify
 checks the full asked-for cost before running a query but gives back the
-unused part afterwards, so a list asked as `first: 100` that returns 2 items
-needs ~300 points free but uses only ~10. Every request prints its real
-cost (`query cost X (asked Y)`) so the page sizes can be tuned.
+unused part afterwards, so an orders page asked as `first: 100` that
+returns 8 orders needs 137 points free but uses only ~20. Every request
+prints its real cost (`query cost X (asked Y)`) so the page sizes can be
+tuned.
+Measured on the dev store (2026-12-19), with 20 line items and 10 refunds
+asked per order (`LINE_ITEMS_PER_ORDER`, `MAX_REFUNDS_PER_ORDER`): the
+reserved amount depends only on the page sizes we ask for, not on how big
+the orders are, and grows slowly. A page of 8 orders reserved 62 points,
+100 orders 137, and 250 (Shopify's largest page) 167, so all are far under
+the 1,000 limit. If you change any of these sizes or add fields to the
+query, run the sync once and check the `asked Y` number again.
 
 **Full order history.** The daily sync asks for orders *changed* in the
 last 30 days. A new merchant with 3 years of orders would then see only one
