@@ -252,10 +252,13 @@ After launch, each becomes its own `V` file.
        used 17-18; each refund lookup (query 3) asked 19 and used 10-15;
        store settings 1. Our estimate in `extract_shopify.py` ("~715 of the
        1,000 cap") is about 11x too high: Shopify charges roughly 8 points
-       per order here. Page sizes NOT changed yet: the dev store's orders
-       have only 1-2 line items. Before raising `ORDERS_PER_PAGE` (e.g. to
-       50-100, i.e. far fewer requests for a big history load), check the
-       asked cost on a store with large orders, then fix the comment.
+       per order here. Page sizes NOT changed yet. The asked cost depends
+       on the query's page sizes (`ORDERS_PER_PAGE`, `LINE_ITEMS_PER_ORDER`),
+       not on the orders: 62 for a page of 3 and for a page of 8. Only the
+       used cost depends on the data, and it counts against the refill
+       rate, not the 1,000 cap per query. So try `ORDERS_PER_PAGE = 50` on
+       the dev store, note the asked cost, then fix the comment in
+       `extract_shopify.py` (far fewer requests for a big history load).
   3. Refund part of an order in the admin, run again: does the order come
      back (does its `updatedAt` change on a refund)? One new
      `fact_refunds` row, status updated, nothing duplicated?
@@ -329,8 +332,8 @@ After launch, each becomes its own `V` file.
   - Run the sync on real orders and check the printed `query cost` lines;
     tune `ORDERS_PER_PAGE` / `LINE_ITEMS_PER_ORDER` so a page stays well
     under 1,000 points. **Checked 2026-12-19:** a page of 8 orders asks
-    62 points (far under 1,000; details in the runbook, B2). Tuning waits
-    for a store with large orders.
+    62 points (far under 1,000; details in the runbook, B2). Next: try
+    `ORDERS_PER_PAGE = 50` on the dev store and read the asked cost.
   - Check the stored totals against Shopify's own reports for the same days.
   - Shopify shows only the last 60 days of orders unless the app has the
     `read_all_orders` permission; request it before any backfill longer than that.
